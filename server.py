@@ -47,7 +47,7 @@ POSITION_MESSAGE_TYPES = [
     "LongRangeAisBroadcastMessage",
 ]
 # 超过这个时间没有收到更新，就从后端缓存中清除船舶。
-STALE_AFTER_SECONDS = 20 * 60
+STALE_AFTER_SECONDS = 10 * 60
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("ais-map")
