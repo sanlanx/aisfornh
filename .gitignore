@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+# Keep the downloaded AISStream credential out of version control.
+apikey.yaml

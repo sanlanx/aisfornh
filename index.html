@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>南海 AIS 实时船位</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <style>
+      /* 页面整体采用深色地图面板，顶部信息卡片悬浮在地图之上。 */
+      :root { color-scheme: dark; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #071523; color: #e6f2ff; }
+      header { position: absolute; z-index: 1000; top: 14px; left: 14px; right: 14px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; }
+      .title, .status { pointer-events: auto; background: rgba(5, 17, 29, .9); border: 1px solid rgba(122, 186, 226, .28); border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,.22); backdrop-filter: blur(8px); }
+      .title { padding: 12px 16px; }
+      h1 { margin: 0; font-size: 18px; letter-spacing: .02em; }
+      .subtitle { margin-top: 4px; color: #91aec3; font-size: 12px; }
+      .status { display: flex; gap: 10px; align-items: center; padding: 9px 12px; font-size: 12px; color: #b9cedd; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: #efb04f; box-shadow: 0 0 12px currentColor; }
+      .dot.connected { background: #4bd692; }
+      .dot.error { background: #ef6a6a; }
+      #map { height: 100vh; width: 100vw; background: #0b2335; }
+      .leaflet-control-attribution { font-size: 10px; }
+      .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #0b1d2c; color: #e6f2ff; }
+      .popup h3 { margin: 0 0 7px; font-size: 14px; }
+      .popup table { border-collapse: collapse; font-size: 12px; }
+      .popup td { padding: 2px 7px 2px 0; }
+      .popup td:first-child { color: #8caabd; }
+      /* 船舶标记使用 CSS 三角形，后面的 JavaScript 会按航向旋转它。 */
+      .vessel-arrow-icon { background: transparent; border: 0; }
+      .vessel-arrow-shape { display: block; width: 0; height: 0; margin: 1px auto 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 19px solid var(--arrow-color); filter: drop-shadow(0 1px 2px rgba(0,0,0,.9)); transform-origin: 50% 60%; }
+      .legend { position: absolute; z-index: 1000; left: 14px; bottom: 20px; padding: 9px 12px; border-radius: 8px; background: rgba(5, 17, 29, .86); color: #a8c0d0; font-size: 11px; }
+      .legend strong { color: #e6f2ff; }
+      @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } }
+    </style>
+  </head>
+  <body>
+    <!-- 左上角显示地图标题，右上角显示后端与 AISStream 的连接状态。 -->
+    <header>
+      <div class="title"><h1>南海 AIS 实时船位</h1><div class="subtitle">北纬 3°–23° · 东经 99°–122° · 数据源 AISStream</div></div>
+      <div class="status"><span id="status-dot" class="dot"></span><span id="status-text">正在连接 AISStream…</span><strong id="vessel-count">0 艘</strong></div>
+    </header>
+    <!-- Leaflet 会把地图和船舶箭头渲染到这个容器中。 -->
+    <div id="map" aria-label="南海 AIS 船舶地图"></div>
+    <div class="legend"><strong>实时更新</strong> · 标记颜色按航速变化 · 点击船只查看 AIS 详情 · 开放海域覆盖取决于 AIS 接收站</div>
+    <!-- Leaflet 是地图显示库，必须在下面的业务脚本之前加载。 -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <script>
+      // 创建 Leaflet 地图。preferCanvas 可以在船舶较多时减少绘制开销。
+      const map = L.map('map', { preferCanvas: true, minZoom: 3, maxZoom: 12, maxBoundsViscosity: 0.8 });
+      // Leaflet 的坐标顺序是 [纬度, 经度]，这里直接对应南海范围。
+      const southChinaBounds = [[3, 99], [23, 122]];
+      // 首次打开时完整显示用户要求的范围，并限制地图不要拖得太远。
+      map.fitBounds(southChinaBounds, { padding: [0, 0] });
+      map.setMaxBounds([[1, 97], [25, 124]]);
+      // 加载 OpenStreetMap 底图；浏览器需要联网才能看到瓦片地图。
+      const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+      }).addTo(map);
+      L.control.scale({ imperial: false }).addTo(map);
+      L.rectangle(southChinaBounds, { color: '#3d9bd1', weight: 1, dashArray: '6 5', fill: false }).addTo(map);
+
+      const markers = new Map();
+      const lastSeen = new Map();
+      const countEl = document.getElementById('vessel-count');
+      const statusText = document.getElementById('status-text');
+      const statusDot = document.getElementById('status-dot');
+
+      // 根据船舶对地航速设置颜色：停船为黄色，速度越快颜色越偏紫。
+      function speedColor(sog) {
+        if (sog == null) return '#c6d4dc';
+        if (sog < 1) return '#f2bd54';
+        if (sog < 10) return '#55c8d9';
+        if (sog < 20) return '#64a7f3';
+        return '#c07cf2';
+      }
+      function format(value, suffix = '') {
+        return value === null || value === undefined || value === '' ? '—' : `${value}${suffix}`;
+      }
+
+      // COG 是船舶实际运动方向，优先用于箭头；没有有效 COG 时才使用船艏向。
+      // 511 等 AIS 保留值表示方向未知，因此会被排除。
+      function direction(v) {
+        const candidate = Number(v.cog);
+        if (Number.isFinite(candidate) && candidate >= 0 && candidate < 360) return candidate;
+        const heading = Number(v.heading);
+        return Number.isFinite(heading) && heading >= 0 && heading < 360 ? heading : 0;
+      }
+
+      // 生成一个向北的 CSS 三角形，再通过 transform 旋转到实际航向。
+      function arrowIcon(v) {
+        const angle = direction(v);
+        const color = speedColor(v.sog);
+        return L.divIcon({
+          className: 'vessel-arrow-icon',
+          html: `<span class="vessel-arrow-shape" style="--arrow-color:${color}; transform: rotate(${angle}deg)"></span>`,
+          iconSize: [20, 22],
+          iconAnchor: [10, 11],
+          popupAnchor: [0, -10]
+        });
+      }
+
+      // 生成点击船舶后显示的信息窗口。
+      function popup(v) {
+        return `<div class="popup"><h3>${escapeHtml(v.name || 'Unknown vessel')}</h3><table>`
+          + `<tr><td>MMSI</td><td>${format(v.mmsi)}</td></tr>`
+          + `<tr><td>位置</td><td>${Number(v.latitude).toFixed(5)}, ${Number(v.longitude).toFixed(5)}</td></tr>`
+          + `<tr><td>航速</td><td>${format(v.sog, ' kn')}</td></tr>`
+          + `<tr><td>航向</td><td>${format(v.cog, '°')}</td></tr>`
+          + `<tr><td>船艏向</td><td>${format(v.heading, '°')}</td></tr>`
+          + `<tr><td>导航状态</td><td>${format(v.navStatus)}</td></tr>`
+          + `<tr><td>报文类型</td><td>${format(v.messageType)}</td></tr>`
+          + `<tr><td>AIS 时间</td><td>${format(v.timestamp)}</td></tr>`
+          + `</table></div>`;
+      }
+      function escapeHtml(value) {
+        return String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+      }
+
+      // 收到一条船位时：新建标记，或更新已有标记的位置和方向。
+      function updateVessel(v) {
+        if (!v || v.mmsi == null || v.latitude == null || v.longitude == null) return;
+        const key = String(v.mmsi);
+        let marker = markers.get(key);
+        if (!marker) {
+          marker = L.marker([v.latitude, v.longitude], { icon: arrowIcon(v), keyboard: false, title: v.name || `MMSI ${v.mmsi}` });
+          marker.addTo(map);
+          markers.set(key, marker);
+        } else {
+          marker.setLatLng([v.latitude, v.longitude]);
+          marker.setIcon(arrowIcon(v));
+        }
+        marker.bindPopup(popup(v), { maxWidth: 280 });
+        lastSeen.set(key, { time: (v.receivedAt || Date.now() / 1000) * 1000, vessel: v });
+        countEl.textContent = `${markers.size} 艘`;
+      }
+
+      // 更新顶部连接状态指示灯和文字。
+      function setStatus(status) {
+        const state = status && status.state || 'unknown';
+        statusDot.className = `dot ${state === 'connected' ? 'connected' : state === 'error' ? 'error' : ''}`;
+        statusText.textContent = state === 'connected' ? 'AISStream 已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接 AISStream…' : state;
+      }
+
+      // 浏览器只连接本地后端；后端负责连接 AISStream 并隐藏 API Key。
+      function connect() {
+        const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+        ws.onopen = () => setStatus({ state: 'connected' });
+        ws.onclose = () => { setStatus({ state: 'reconnecting' }); setTimeout(connect, 2000); };
+        ws.onerror = () => setStatus({ state: 'error' });
+        ws.onmessage = event => {
+          const message = JSON.parse(event.data);
+          if (message.type === 'status') setStatus(message.status);
+          if (message.type === 'snapshot') (message.vessels || []).forEach(updateVessel);
+          if (message.type === 'position') updateVessel(message.vessel);
+        };
+      }
+
+      // 超过 20 分钟没有更新的船从地图移除，避免显示过期位置。
+      setInterval(() => {
+        const cutoff = Date.now() - 20 * 60 * 1000;
+        for (const [key, value] of lastSeen) {
+          if (value.time < cutoff) { map.removeLayer(markers.get(key)); markers.delete(key); lastSeen.delete(key); }
+        }
+        countEl.textContent = `${markers.size} 艘`;
+      }, 30 * 1000);
+      connect();
+    </script>
+  </body>
+</html>
