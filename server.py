@@ -1,7 +1,7 @@
-"""AISStream 到浏览器的实时船位中转服务。
+"""Open Waters AIS 到浏览器的实时船位中转服务。
 
-API Key 只在本程序所在的后端读取。浏览器只连接本地 ``/ws`` 接口，
-因此不会拿到 AISStream 的密钥。
+Token 只在本程序所在的后端读取。浏览器只连接本地 ``/ws`` 接口，
+因此不会拿到 Open Waters 的凭据。
 """
 
 from __future__ import annotations
@@ -26,12 +26,18 @@ BASE_DIR = Path(__file__).resolve().parent
 HOST = os.getenv("AIS_MAP_HOST", "127.0.0.1")
 PORT = int(os.getenv("AIS_MAP_PORT", "8000"))
 # 默认读取项目目录下的 apikey.yaml，也支持用环境变量指定其他文件。
-API_KEY_FILE = Path(os.getenv("AISSTREAM_APIKEY_FILE", str(BASE_DIR / "apikey.yaml")))
-AISSTREAM_URL = "wss://stream.aisstream.io/v0/stream"
+API_KEY_FILE = Path(
+    os.getenv(
+        "OPENWATERS_APIKEY_FILE",
+        os.getenv("AISSTREAM_APIKEY_FILE", str(BASE_DIR / "apikey.yaml")),
+    )
+)
+OPENWATERS_URL = "wss://ais.openwaters.io/v0/stream"
 
-# 注意：AISStream 使用 [纬度, 经度]，而 GeoJSON 通常使用 [经度, 纬度]。
+# 注意：兼容流使用 [纬度, 经度]，而 GeoJSON 通常使用 [经度, 纬度]。
 # 这里的两个角点分别是南海范围的西南角和东北角。
-SOUTH_CHINA_SEA_BBOX = [[[3.0, 99.0], [23.0, 122.0]]]
+# Open Waters 个人 Token 的订阅面积上限为 400 平方度；20°×20° 正好达到上限。
+SOUTH_CHINA_SEA_BBOX = [[[3.0, 99.0], [23.0, 119.0]]]
 # 不同 AIS 船型使用不同的消息名。除了 Class A 的 PositionReport，
 # 也订阅 Class B 和远距离 AIS 报文，避免漏掉部分船舶。
 POSITION_MESSAGE_TYPES = [
@@ -54,10 +60,9 @@ def _key_name(name: Any) -> str:
 
 
 def load_api_key(path: Path = API_KEY_FILE) -> str:
-    """从 YAML 读取 API Key，但绝不把密钥写入日志或返回给前端。
+    """从 YAML 读取 Open Waters Token，但绝不写入日志或返回给前端。
 
-    下载文件目前使用了 ``AISSream`` 这个拼写，因此这里同时兼容
-    ``AISSream``、``AISStream``、``api_key`` 等键名。
+    兼容 ``OpenWaters``、``AISStream``、``AISSream``、``api_key`` 等键名。
     """
 
     if not path.exists():
@@ -67,7 +72,15 @@ def load_api_key(path: Path = API_KEY_FILE) -> str:
 
     value: Any = None
     if isinstance(content, dict):
-        accepted = {"aisstream", "aissream", "apikey", "apikeyvalue", "token"}
+        accepted = {
+            "openwaters",
+            "openwatersais",
+            "aisstream",
+            "aissream",
+            "apikey",
+            "apikeyvalue",
+            "token",
+        }
         for key, candidate in content.items():
             if _key_name(key) in accepted:
                 value = candidate
@@ -77,13 +90,13 @@ def load_api_key(path: Path = API_KEY_FILE) -> str:
 
     if not isinstance(value, str) or not value.strip():
         raise ValueError(
-            f"{path} must contain an AISStream key, for example: AISStream: <key>"
+            f"{path} must contain an Open Waters token, for example: OpenWaters: <token>"
         )
     return value.strip()
 
 
 def _get(mapping: Any, *names: str) -> Any:
-    """从 AISStream 字典中读取字段，并兼容大小写或命名差异。"""
+    """从兼容流字典中读取字段，并兼容大小写或命名差异。"""
 
     if not isinstance(mapping, dict):
         return None
@@ -114,9 +127,9 @@ def _integer(value: Any) -> int | None:
 
 
 def normalize_position(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """把 AISStream 的 PositionReport 转成网页使用的简化船位对象。"""
+    """把 Open Waters 兼容流的 PositionReport 转成网页使用的简化船位对象。"""
 
-    # AISStream 报文主要分为 Message 和 MetaData 两部分。不同类型的
+    # 兼容流报文主要分为 Message 和 MetaData 两部分。不同类型的
     # 位置报文名称不同，但内部都包含 UserID、Latitude、Longitude 等字段。
     message = payload.get("Message") or {}
     message_type = payload.get("MessageType")
@@ -184,20 +197,20 @@ async def broadcast(app: web.Application, message: dict[str, Any]) -> None:
 
 
 async def ais_stream_loop(app: web.Application) -> None:
-    """保持 AISStream 长连接；网络异常时自动重连。"""
+    """保持 Open Waters AIS 长连接；网络异常时自动重连。"""
 
     api_key = load_api_key()
     delay = 1
     last_prune = 0.0
     while True:
         try:
-            # 建立连接并发送订阅范围。AISStream 的 BoundingBoxes 顺序是
+            # 建立连接并发送订阅范围。兼容接口的 BoundingBoxes 顺序是
             # [纬度, 经度]，FilterMessageTypes 限制为位置报告。
             app_status(app, "connecting")
             await broadcast(app, {"type": "status", "status": app["status"]})
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(
-                    AISSTREAM_URL,
+                    OPENWATERS_URL,
                     compress=15,
                     heartbeat=30,
                     max_msg_size=4 * 1024 * 1024,
@@ -214,13 +227,13 @@ async def ais_stream_loop(app: web.Application) -> None:
                     await broadcast(app, {"type": "status", "status": app["status"]})
 
                     async for message in upstream:
-                        # 压缩后 AISStream 可能返回二进制 WebSocket 帧；
+                        # 压缩后服务可能返回二进制 WebSocket 帧；
                         # json.loads 同时支持 str 和 bytes，所以两种帧统一处理。
                         if message.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                             try:
                                 payload = json.loads(message.data)
                             except json.JSONDecodeError:
-                                logger.warning("Received non-JSON AISStream message")
+                                logger.warning("Received non-JSON Open Waters message")
                                 continue
                             vessel = normalize_position(payload)
                             if vessel is None:
@@ -245,7 +258,7 @@ async def ais_stream_loop(app: web.Application) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # 长连接运行时出现短暂异常是正常情况
-            logger.warning("AISStream connection failed: %s", exc)
+            logger.warning("Open Waters connection failed: %s", exc)
             app_status(app, "reconnecting", str(exc))
             await broadcast(app, {"type": "status", "status": app["status"]})
             await asyncio.sleep(delay)
@@ -289,7 +302,7 @@ async def browser_ws(request: web.Request) -> web.WebSocketResponse:
 
 
 async def on_startup(app: web.Application) -> None:
-    # 在 HTTP 服务启动前先验证密钥文件；密钥本身不会被记录或发送给浏览器。
+    # 在 HTTP 服务启动前先验证 Token 文件；Token 本身不会被记录或发送给浏览器。
     load_api_key()
     app["ais_task"] = asyncio.create_task(ais_stream_loop(app))
 

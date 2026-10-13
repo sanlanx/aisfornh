@@ -35,10 +35,10 @@
     </style>
   </head>
   <body>
-    <!-- 左上角显示地图标题，右上角显示后端与 AISStream 的连接状态。 -->
+    <!-- 左上角显示地图标题，右上角显示后端与 Open Waters AIS 的连接状态。 -->
     <header>
-      <div class="title"><h1>南海 AIS 实时船位</h1><div class="subtitle">北纬 3°–23° · 东经 99°–122° · 数据源 AISStream</div></div>
-      <div class="status"><span id="status-dot" class="dot"></span><span id="status-text">正在连接 AISStream…</span><strong id="vessel-count">0 艘</strong></div>
+      <div class="title"><h1>南海 AIS 实时船位</h1><div class="subtitle">北纬 3°–23° · 东经 99°–119° · 数据源 Open Waters AIS</div></div>
+      <div class="status"><span id="status-dot" class="dot"></span><span id="status-text">正在连接 Open Waters…</span><strong id="vessel-count">0 艘</strong></div>
     </header>
     <!-- Leaflet 会把地图和船舶箭头渲染到这个容器中。 -->
     <div id="map" aria-label="南海 AIS 船舶地图"></div>
@@ -49,7 +49,7 @@
       // 创建 Leaflet 地图。preferCanvas 可以在船舶较多时减少绘制开销。
       const map = L.map('map', { preferCanvas: true, minZoom: 3, maxZoom: 12, maxBoundsViscosity: 0.8 });
       // Leaflet 的坐标顺序是 [纬度, 经度]，这里直接对应南海范围。
-      const southChinaBounds = [[3, 99], [23, 122]];
+      const southChinaBounds = [[3, 99], [23, 119]];
       // 首次打开时完整显示用户要求的范围，并限制地图不要拖得太远。
       map.fitBounds(southChinaBounds, { padding: [0, 0] });
       map.setMaxBounds([[1, 97], [25, 124]]);
@@ -140,10 +140,10 @@
       function setStatus(status) {
         const state = status && status.state || 'unknown';
         statusDot.className = `dot ${state === 'connected' ? 'connected' : state === 'error' ? 'error' : ''}`;
-        statusText.textContent = state === 'connected' ? 'AISStream 已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接 AISStream…' : state;
+        statusText.textContent = state === 'connected' ? 'Open Waters 已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接 Open Waters…' : state;
       }
 
-      // 浏览器只连接本地后端；后端负责连接 AISStream 并隐藏 API Key。
+      // 浏览器只连接本地后端；后端负责连接 Open Waters 并隐藏 Token。
       function connect() {
         const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
         ws.onopen = () => setStatus({ state: 'connected' });
