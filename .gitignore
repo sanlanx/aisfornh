@@ -4,3 +4,7 @@ __pycache__/
 .env
 # Keep the downloaded AISStream credential out of version control.
 apikey.yaml
+# 运行期生成的船型缓存，不纳入版本控制。
+vessel_types_cache.json
+# 临时诊断脚本。
+_diag_*.py

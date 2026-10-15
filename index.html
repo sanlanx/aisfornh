@@ -22,6 +22,12 @@
       #map { height: 100vh; width: 100vw; background: #0b2335; }
       .leaflet-control-attribution { font-size: 10px; }
       .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #0b1d2c; color: #e6f2ff; }
+      /* 岛礁名称标注：半透明小标签，避免遮挡底图。 */
+      .reef-label-tip { background: rgba(5,17,29,.72); border: 0; box-shadow: none; color: #ffe6a8; font-size: 11px; padding: 1px 5px; white-space: nowrap; }
+      .reef-label-tip::before { display: none; }
+      .ring-legend { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 5px; }
+      .ring-legend span { display: inline-flex; align-items: center; gap: 5px; }
+      .ring-legend i { width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid currentColor; background: color-mix(in srgb, currentColor 12%, transparent); }
       .popup h3 { margin: 0 0 7px; font-size: 14px; }
       .popup table { border-collapse: collapse; font-size: 12px; }
       .popup td { padding: 2px 7px 2px 0; }
@@ -29,9 +35,19 @@
       /* 船舶标记使用 CSS 三角形，后面的 JavaScript 会按航向旋转它。 */
       .vessel-arrow-icon { background: transparent; border: 0; }
       .vessel-arrow-shape { display: block; width: 0; height: 0; margin: 1px auto 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 19px solid var(--arrow-color); filter: drop-shadow(0 1px 2px rgba(0,0,0,.9)); transform-origin: 50% 60%; }
-      .legend { position: absolute; z-index: 1000; left: 14px; bottom: 20px; padding: 9px 12px; border-radius: 8px; background: rgba(5, 17, 29, .86); color: #a8c0d0; font-size: 11px; }
+      .filters { position: absolute; z-index: 1000; top: 86px; right: 14px; width: 230px; max-height: min(70vh, 520px); overflow: auto; padding: 12px; border-radius: 10px; background: rgba(5, 17, 29, .92); border: 1px solid rgba(122, 186, 226, .28); box-shadow: 0 8px 24px rgba(0,0,0,.22); backdrop-filter: blur(8px); }
+      .filters-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
+      .filters-title { color: #e6f2ff; font-size: 13px; font-weight: 700; }
+      .filter-actions { display: flex; gap: 5px; }
+      .filter-actions button { border: 1px solid rgba(145, 174, 195, .4); border-radius: 5px; padding: 3px 6px; background: rgba(32, 62, 82, .8); color: #c7dbe8; cursor: pointer; font-size: 11px; }
+      .filter-actions button:hover { background: rgba(55, 101, 130, .9); }
+      .filter-option { display: flex; align-items: center; gap: 7px; min-height: 25px; color: #b9cedd; font-size: 12px; cursor: pointer; }
+      .filter-option input { accent-color: #54c7df; }
+      .type-swatch { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; box-shadow: 0 0 5px currentColor; }
+      .filter-count { margin-left: auto; color: #7895a8; font-variant-numeric: tabular-nums; }
+      .legend { position: absolute; z-index: 1000; left: 14px; bottom: 76px; padding: 9px 12px; border-radius: 8px; background: rgba(5, 17, 29, .86); color: #a8c0d0; font-size: 11px; }
       .legend strong { color: #e6f2ff; }
-      @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } }
+      @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } .filters { top: auto; right: 10px; bottom: 52px; width: min(230px, calc(100vw - 20px)); max-height: 45vh; } .legend { left: 10px; bottom: 76px; max-width: calc(100vw - 20px); } }
     </style>
   </head>
   <body>
@@ -42,38 +58,223 @@
     </header>
     <!-- Leaflet 会把地图和船舶箭头渲染到这个容器中。 -->
     <div id="map" aria-label="南海 AIS 船舶地图"></div>
-    <div class="legend"><strong>实时更新</strong> · 标记颜色按航速变化 · 点击船只查看 AIS 详情 · 开放海域覆盖取决于 AIS 接收站</div>
+    <aside class="filters" aria-label="船只类型筛选">
+      <div class="filters-header"><span class="filters-title">船只类型</span><span class="filter-actions"><button id="select-all" type="button">全选</button><button id="select-none" type="button">清空</button></span></div>
+      <div id="type-filters"></div>
+    </aside>
+    <div class="legend">
+      <div><strong>箭头</strong>=船只（颜色按类型，按航向旋转）· 点击查看 AIS 详情 · 左下角切换底图/图层</div>
+      <div class="ring-legend" style="color:#4db6ff">岛礁分层：
+        <span style="color:#ff4040"><i></i>领海 12 nm</span>
+        <span style="color:#ffa31a"><i></i>毗连区 24 nm</span>
+        <span style="color:#4db6ff"><i></i>专属经济区 200 nm</span>
+      </div>
+    </div>
     <!-- Leaflet 是地图显示库，必须在下面的业务脚本之前加载。 -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <!-- 南海岛礁坐标数据；可直接编辑 reefs.js 增删岛礁。 -->
+    <script src="reefs.js"></script>
     <script>
       // 创建 Leaflet 地图。preferCanvas 可以在船舶较多时减少绘制开销。
-      const map = L.map('map', { preferCanvas: true, minZoom: 3, maxZoom: 12, maxBoundsViscosity: 0.8 });
+      // ArcGIS 的高分辨率底图提供到 23 级；地图本身也要允许缩放到这个级别。
+      const map = L.map('map', { preferCanvas: true, minZoom: 3, maxZoom: 23, maxBoundsViscosity: 0.8 });
       // Leaflet 的坐标顺序是 [纬度, 经度]，这里直接对应南海范围。
       const southChinaBounds = [[3, 99], [23, 119]];
       // 首次打开时完整显示用户要求的范围，并限制地图不要拖得太远。
-      map.fitBounds(southChinaBounds, { padding: [0, 0] });
+      // 初始视图定位到南海中部岛礁密集区（西沙+南沙+黄岩岛），缩放到 6 级，
+      // 这样开图就能看清 12 / 24 海里分层圆环；想看全南海船舶再缩小即可。
+      map.setView([13, 113.5], 6);
       map.setMaxBounds([[1, 97], [25, 124]]);
-      // 加载 OpenStreetMap 底图；浏览器需要联网才能看到瓦片地图。
-      const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        maxZoom: 19,
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+      // 默认使用 ArcGIS World Imagery 卫星影像：礁盘、岛屿轮廓的细节最清晰。
+      // 浏览器需要联网才能加载这些在线瓦片；所有图层都只在前端请求公开瓦片。
+      const esriImagery = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 19,
+        maxZoom: 23,
+        attribution: 'Tiles &copy; Esri, Vantor, Earthstar Geographics, and the GIS User Community'
+      });
+      // Esri Clarity 高分辨率影像：礁盘、岛屿轮廓比标准影像更细；原生瓦片可到 23 级。
+      // 这是“更细粒度底图”的首选，放大看岛礁边界最清楚，所以设为默认底图。
+      const esriClarity = L.tileLayer('https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 23,
+        maxZoom: 23,
+        attribution: 'Tiles &copy; Esri Clarity, Maxar, Earthstar Geographics'
       }).addTo(map);
+      // ArcGIS World Topo 地形图：查看沿岸和地名注记时切换使用。
+      const esriTopo = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 19,
+        maxZoom: 23,
+        attribution: 'Tiles &copy; Esri, HERE, Garmin, Intermap, increment P Corp., GEBCO, USGS, FAO, NPS, NRCAN, GeoBase, IGN, Kadaster NL, Ordnance Survey, Esri Japan, METI, Esri China (Hong Kong), &copy; OpenStreetMap contributors, and the GIS User Community'
+      });
+      const esriOcean = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 16,
+        maxZoom: 23,
+        attribution: 'Tiles &copy; Esri, Garmin, GEBCO, NOAA NGDC, and other contributors'
+      });
+      const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxNativeZoom: 19,
+        maxZoom: 23,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      });
+      // Esri 边界与地名参考层：在卫星影像上叠加清晰的海岸线、行政边界和地名注记。
+      const esriReference = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+        maxNativeZoom: 19,
+        maxZoom: 23,
+        pane: 'shadowPane',
+        attribution: 'Labels &copy; Esri'
+      });
+      // OpenSeaMap 是海图航标叠加层，适合在卫星影像或地形图上查看航标和航道信息。
+      const openSeaMap = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {
+        maxNativeZoom: 18,
+        maxZoom: 23,
+        opacity: 0.9,
+        attribution: '<a href="https://www.openseamap.org/">OpenSeaMap</a> contributors'
+      });
       L.control.scale({ imperial: false }).addTo(map);
       L.rectangle(southChinaBounds, { color: '#3d9bd1', weight: 1, dashArray: '6 5', fill: false }).addTo(map);
 
+      // —— 南海岛礁分层圆环（12 / 24 / 200 海里）——
+      // 围绕 reefs.js 中每个岛礁中心点画同心圆，不同距离用不同颜色区分：
+      // 12 海里=领海、24 海里=毗连区、200 海里=专属经济区（EEZ）。
+      // 这些圆是以岛礁中心为圆心的等距缓冲区，仅作可视化参考，
+      // 不代表任何领海基线或法律边界。
+      const NM_IN_METERS = 1852;
+      const REEF_RING_SPECS = [
+        // 12 / 24 海里圈半径小，线加粗加亮，缩小时也容易看到；
+        // 200 海里圈半径很大，线细、填充淡，避免互相大面积重叠盖住海图。
+        { nm: 12,  color: '#ff4040', label: '领海 12 海里',        defaultOn: true,  weight: 2.4, opacity: 0.95, fillOpacity: 0.10 },
+        { nm: 24,  color: '#ffa31a', label: '毗连区 24 海里',      defaultOn: true,  weight: 2.0, opacity: 0.92, fillOpacity: 0.07 },
+        { nm: 200, color: '#4db6ff', label: '专属经济区 200 海里', defaultOn: true,  weight: 1.4, opacity: 0.80, fillOpacity: 0.035 },
+      ];
+      // 独立 pane 控制叠放：外圈在下、内圈在上，且都位于船舶标记之下，不挡点击。
+      REEF_RING_SPECS.forEach((spec, i) => {
+        spec.pane = `reef-ring-${spec.nm}`;
+        map.createPane(spec.pane);
+        map.getPane(spec.pane).style.zIndex = 350 + i;
+        map.getPane(spec.pane).style.pointerEvents = 'none';
+      });
+      map.createPane('reef-label');
+      map.getPane('reef-label').style.zIndex = 360;
+
+      const reefs = Array.isArray(window.SOUTH_CHINA_SEA_REEFS) ? window.SOUTH_CHINA_SEA_REEFS : [];
+      const ringLayers = {};
+      REEF_RING_SPECS.forEach(spec => { ringLayers[spec.nm] = L.layerGroup(); });
+      const reefLabelLayer = L.layerGroup();
+
+      reefs.forEach(reef => {
+        if (typeof reef.lat !== 'number' || typeof reef.lon !== 'number') return;
+        const center = [reef.lat, reef.lon];
+        REEF_RING_SPECS.forEach(spec => {
+          L.circle(center, {
+            pane: spec.pane, radius: spec.nm * NM_IN_METERS, interactive: false,
+            color: spec.color, weight: spec.weight, opacity: spec.opacity,
+            fillColor: spec.color, fillOpacity: spec.fillOpacity
+          }).addTo(ringLayers[spec.nm]);
+        });
+        L.circleMarker(center, {
+          pane: 'reef-label', radius: 3, color: '#ffffff', weight: 1,
+          fillColor: '#ffd166', fillOpacity: 1
+        }).bindTooltip(`${reef.name}${reef.group ? '（' + reef.group + '）' : ''}`,
+          { permanent: true, direction: 'right', className: 'reef-label-tip', offset: [6, 0] }
+        ).addTo(reefLabelLayer);
+      });
+
+      // 默认显示 12 / 24 海里圈和岛礁名称；200 海里圈半径很大，默认关闭。
+      REEF_RING_SPECS.forEach(spec => { if (spec.defaultOn) ringLayers[spec.nm].addTo(map); });
+      reefLabelLayer.addTo(map);
+
+      L.control.layers({
+        'Esri Clarity 高清影像（默认）': esriClarity,
+        'ArcGIS 卫星影像': esriImagery,
+        'ArcGIS 地形': esriTopo,
+        'ArcGIS 海洋底图': esriOcean,
+        'OpenStreetMap': osm
+      }, {
+        '岛礁名称': reefLabelLayer,
+        '领海 12 海里': ringLayers[12],
+        '毗连区 24 海里': ringLayers[24],
+        '专属经济区 200 海里': ringLayers[200],
+        '海岸线/地名注记': esriReference,
+        'OpenSeaMap 航标': openSeaMap
+      }, { position: 'bottomleft', collapsed: true }).addTo(map);
+
       const markers = new Map();
+      const vessels = new Map();
       const lastSeen = new Map();
       const countEl = document.getElementById('vessel-count');
       const statusText = document.getElementById('status-text');
       const statusDot = document.getElementById('status-dot');
+      const typeFiltersEl = document.getElementById('type-filters');
+      const typeCountEls = new Map();
+      const TYPE_COLORS = {
+        '未知类型': '#c6d4dc', '捕捞船': '#f2bd54', '拖船': '#f28c8c',
+        '疏浚/水下作业': '#d6a15d', '潜水作业': '#a88bea', '军舰': '#e56b9f',
+        '帆船': '#67d6b0', '游艇': '#52c7df', '高速船': '#64a7f3',
+        '引航船': '#f4a261', '搜救船': '#ff6b6b', '服务船': '#9cc96b',
+        '客船': '#c18cf2', '货船': '#4db6ac', '油轮': '#d6c15d', '其他船舶': '#91aec3'
+      };
+      const TYPE_ORDER = Object.keys(TYPE_COLORS);
+      const selectedTypes = new Set(TYPE_ORDER);
 
-      // 根据船舶对地航速设置颜色：停船为黄色，速度越快颜色越偏紫。
-      function speedColor(sog) {
-        if (sog == null) return '#c6d4dc';
-        if (sog < 1) return '#f2bd54';
-        if (sog < 10) return '#55c8d9';
-        if (sog < 20) return '#64a7f3';
-        return '#c07cf2';
+      function vesselType(v) {
+        return TYPE_COLORS[v && v.vesselType] ? v.vesselType : '未知类型';
+      }
+      function typeColor(type) {
+        return TYPE_COLORS[type] || TYPE_COLORS['未知类型'];
+      }
+      function vesselTypeSource(v) {
+        if (v && v.vesselTypeSource === 'ais') return 'AIS 船型编码';
+        if (v && v.vesselTypeSource === 'name') return '船名关键词推断';
+        return '尚未收到船型数据';
+      }
+      function dataSourceNames(v) {
+        const names = { openwaters: 'Open Waters', aisstream: 'AISStream' };
+        return (v && Array.isArray(v.dataSources) ? v.dataSources : [])
+          .map(source => names[source] || source).join('、') || '—';
+      }
+      function speedValidation(v) {
+        if (!v || !v.sogValidation) return '—';
+        return v.sogValidationDetail ? `${v.sogValidation}（${v.sogValidationDetail}）` : v.sogValidation;
+      }
+      function renderTypeFilters() {
+        typeFiltersEl.replaceChildren();
+        typeCountEls.clear();
+        TYPE_ORDER.forEach(type => {
+          const label = document.createElement('label');
+          label.className = 'filter-option';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = selectedTypes.has(type);
+          checkbox.addEventListener('change', () => {
+            if (checkbox.checked) selectedTypes.add(type);
+            else selectedTypes.delete(type);
+            applyFilters();
+          });
+          const swatch = document.createElement('span');
+          swatch.className = 'type-swatch';
+          swatch.style.backgroundColor = typeColor(type);
+          swatch.style.color = typeColor(type);
+          const name = document.createElement('span');
+          name.textContent = type;
+          const count = document.createElement('span');
+          count.className = 'filter-count';
+          count.textContent = '0';
+          label.append(checkbox, swatch, name, count);
+          typeFiltersEl.append(label);
+          typeCountEls.set(type, count);
+        });
+        updateTypeCounts();
+      }
+      function updateTypeCounts() {
+        const counts = new Map(TYPE_ORDER.map(type => [type, 0]));
+        vessels.forEach(v => counts.set(vesselType(v), (counts.get(vesselType(v)) || 0) + 1));
+        typeCountEls.forEach((element, type) => { element.textContent = counts.get(type) || 0; });
+      }
+      function updateVisibleCount() {
+        countEl.textContent = `${markers.size} 艘`;
+      }
+      function applyFilters() {
+        vessels.forEach((v, key) => syncMarker(key, v));
+        updateVisibleCount();
       }
       function format(value, suffix = '') {
         return value === null || value === undefined || value === '' ? '—' : `${value}${suffix}`;
@@ -91,7 +292,7 @@
       // 生成一个向北的 CSS 三角形，再通过 transform 旋转到实际航向。
       function arrowIcon(v) {
         const angle = direction(v);
-        const color = speedColor(v.sog);
+        const color = typeColor(vesselType(v));
         return L.divIcon({
           className: 'vessel-arrow-icon',
           html: `<span class="vessel-arrow-shape" style="--arrow-color:${color}; transform: rotate(${angle}deg)"></span>`,
@@ -105,9 +306,14 @@
       function popup(v) {
         return `<div class="popup"><h3>${escapeHtml(v.name || 'Unknown vessel')}</h3><table>`
           + `<tr><td>MMSI</td><td>${format(v.mmsi)}</td></tr>`
+          + `<tr><td>船只类型</td><td>${escapeHtml(vesselType(v))}${v.vesselTypeCode == null ? '' : ` (${v.vesselTypeCode})`}</td></tr>`
+          + `<tr><td>类型来源</td><td>${vesselTypeSource(v)}</td></tr>`
+          + `<tr><td>数据来源</td><td>${escapeHtml(dataSourceNames(v))}</td></tr>`
           + `<tr><td>位置</td><td>${Number(v.latitude).toFixed(5)}, ${Number(v.longitude).toFixed(5)}</td></tr>`
           + `<tr><td>航速</td><td>${format(v.sog, ' kn')}</td></tr>`
+          + `<tr><td>航速校验</td><td>${escapeHtml(speedValidation(v))}</td></tr>`
           + `<tr><td>航向</td><td>${format(v.cog, '°')}</td></tr>`
+          + `<tr><td>航向校验</td><td>${format(v.cogInputStatus)}</td></tr>`
           + `<tr><td>船艏向</td><td>${format(v.heading, '°')}</td></tr>`
           + `<tr><td>导航状态</td><td>${format(v.navStatus)}</td></tr>`
           + `<tr><td>报文类型</td><td>${format(v.messageType)}</td></tr>`
@@ -118,11 +324,14 @@
         return String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
       }
 
-      // 收到一条船位时：新建标记，或更新已有标记的位置和方向。
-      function updateVessel(v) {
-        if (!v || v.mmsi == null || v.latitude == null || v.longitude == null) return;
-        const key = String(v.mmsi);
-        let marker = markers.get(key);
+      function syncMarker(key, v) {
+        const visible = selectedTypes.has(vesselType(v));
+        const existing = markers.get(key);
+        if (!visible) {
+          if (existing) { map.removeLayer(existing); markers.delete(key); }
+          return;
+        }
+        let marker = existing;
         if (!marker) {
           marker = L.marker([v.latitude, v.longitude], { icon: arrowIcon(v), keyboard: false, title: v.name || `MMSI ${v.mmsi}` });
           marker.addTo(map);
@@ -132,18 +341,30 @@
           marker.setIcon(arrowIcon(v));
         }
         marker.bindPopup(popup(v), { maxWidth: 280 });
+      }
+
+      // 收到一条船位时：保存最新数据，并按当前筛选条件更新地图标记。
+      function updateVessel(v) {
+        if (!v || v.mmsi == null || v.latitude == null || v.longitude == null) return;
+        const key = String(v.mmsi);
+        vessels.set(key, v);
         lastSeen.set(key, { time: (v.receivedAt || Date.now() / 1000) * 1000, vessel: v });
-        countEl.textContent = `${markers.size} 艘`;
+        syncMarker(key, v);
+        updateTypeCounts();
+        updateVisibleCount();
       }
 
       // 更新顶部连接状态指示灯和文字。
       function setStatus(status) {
         const state = status && status.state || 'unknown';
+        const sources = status && status.sources || {};
+        const sourceNames = { openwaters: 'Open Waters', aisstream: 'AISStream' };
+        const sourceSummary = Object.entries(sources).map(([source, value]) => `${sourceNames[source] || source} ${value.state}`).join(' · ');
         statusDot.className = `dot ${state === 'connected' ? 'connected' : state === 'error' ? 'error' : ''}`;
-        statusText.textContent = state === 'connected' ? 'Open Waters 已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接 Open Waters…' : state;
+        statusText.textContent = sourceSummary || (state === 'connected' ? '数据源已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接数据源…' : state);
       }
 
-      // 浏览器只连接本地后端；后端负责连接 Open Waters 并隐藏 Token。
+      // 浏览器只连接本地后端；后端负责连接两个 AIS 数据源并隐藏 Token。
       function connect() {
         const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
         ws.onopen = () => setStatus({ state: 'connected' });
@@ -157,13 +378,32 @@
         };
       }
 
+      document.getElementById('select-all').addEventListener('click', () => {
+        TYPE_ORDER.forEach(type => selectedTypes.add(type));
+        renderTypeFilters();
+        applyFilters();
+      });
+      document.getElementById('select-none').addEventListener('click', () => {
+        selectedTypes.clear();
+        renderTypeFilters();
+        applyFilters();
+      });
+      renderTypeFilters();
+
       // 超过 20 分钟没有更新的船从地图移除，避免显示过期位置。
       setInterval(() => {
         const cutoff = Date.now() - 20 * 60 * 1000;
         for (const [key, value] of lastSeen) {
-          if (value.time < cutoff) { map.removeLayer(markers.get(key)); markers.delete(key); lastSeen.delete(key); }
+          if (value.time < cutoff) {
+            const marker = markers.get(key);
+            if (marker) map.removeLayer(marker);
+            markers.delete(key);
+            vessels.delete(key);
+            lastSeen.delete(key);
+          }
         }
-        countEl.textContent = `${markers.size} 艘`;
+        updateTypeCounts();
+        updateVisibleCount();
       }, 30 * 1000);
       connect();
     </script>

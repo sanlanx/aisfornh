@@ -1,7 +1,7 @@
-"""Open Waters AIS 到浏览器的实时船位中转服务。
+"""Open Waters 和 AISStream 到浏览器的实时船位中转服务。
 
-Token 只在本程序所在的后端读取。浏览器只连接本地 ``/ws`` 接口，
-因此不会拿到 Open Waters 的凭据。
+两个上游的 Token 只在本程序所在的后端读取。浏览器只连接本地 ``/ws``
+接口，因此不会拿到任何上游凭据。
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ API_KEY_FILE = Path(
     )
 )
 OPENWATERS_URL = "wss://ais.openwaters.io/v0/stream"
+AISSTREAM_URL = "wss://stream.aisstream.io/v0/stream"
 
 # 注意：兼容流使用 [纬度, 经度]，而 GeoJSON 通常使用 [经度, 纬度]。
 # 这里的两个角点分别是南海范围的西南角和东北角。
@@ -46,8 +48,28 @@ POSITION_MESSAGE_TYPES = [
     "ExtendedClassBPositionReport",
     "LongRangeAisBroadcastMessage",
 ]
+# 静态船舶报文包含船型编码。位置报文和静态报文分开处理，但使用同一个
+# 订阅可以让浏览器在收到静态信息后立即更新已有船标记的颜色。
+# - ShipStaticData（type 5）：Class A 船舶的完整静态报文；
+# - StaticDataReport（type 24）：Class B 船舶（渔船、游艇等小船）的静态报文，
+#   南海大量小船只发这一种，漏订阅会导致它们永远拿不到船型。
+STATIC_MESSAGE_TYPES = ["ShipStaticData", "StaticDataReport"]
+AIS_MESSAGE_TYPES = POSITION_MESSAGE_TYPES + STATIC_MESSAGE_TYPES
 # 超过这个时间没有收到更新，就从后端缓存中清除船舶。
 STALE_AFTER_SECONDS = 10 * 60
+SOURCE_COMPARE_SECONDS = 5 * 60
+# 船型一旦判明就记入全局缓存，即使船舶位置过期被清理，船型也会保留一段时间，
+# 这样同一 MMSI 再次出现时能立刻恢复类型，而不是重新变回“未知类型”。
+VESSEL_TYPE_TTL = 2 * 60 * 60
+MAX_AIS_SOG = 102.2
+# 船型缓存落盘路径。静态报文很稀疏（Class A 约每 6 分钟才播一次船型），
+# 若只存在内存，服务一重启就全部丢失，要重新等几分钟才慢慢填回类型。
+# 落盘后重启能立即恢复最近学到的船型。可用环境变量指定其他位置。
+VESSEL_TYPE_CACHE_FILE = Path(
+    os.getenv("VESSEL_TYPE_CACHE_FILE", str(BASE_DIR / "vessel_types_cache.json"))
+)
+# 每隔这么久把内存中的船型缓存写一次盘。
+VESSEL_TYPE_SAVE_INTERVAL = 2 * 60
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("ais-map")
@@ -59,40 +81,49 @@ def _key_name(name: Any) -> str:
     return "".join(ch for ch in str(name).lower() if ch.isalnum())
 
 
-def load_api_key(path: Path = API_KEY_FILE) -> str:
-    """从 YAML 读取 Open Waters Token，但绝不写入日志或返回给前端。
-
-    兼容 ``OpenWaters``、``AISStream``、``AISSream``、``api_key`` 等键名。
-    """
+def load_api_keys(path: Path = API_KEY_FILE) -> dict[str, str]:
+    """读取两个上游 Token；Token 只留在后端内存中，不会返回给前端。"""
 
     if not path.exists():
-        raise FileNotFoundError(f"AISStream key file not found: {path}")
+        raise FileNotFoundError(f"AIS key file not found: {path}")
     with path.open("r", encoding="utf-8") as handle:
         content = yaml.safe_load(handle)
 
-    value: Any = None
+    values: dict[str, str] = {}
     if isinstance(content, dict):
-        accepted = {
-            "openwaters",
-            "openwatersais",
-            "aisstream",
-            "aissream",
-            "apikey",
-            "apikeyvalue",
-            "token",
-        }
         for key, candidate in content.items():
-            if _key_name(key) in accepted:
-                value = candidate
-                break
+            normalized = _key_name(key)
+            if normalized in {"openwaters", "openwatersais"}:
+                target = "openwaters"
+            elif normalized in {"aisstream", "aissream"}:
+                target = "aisstream"
+            elif normalized in {"apikey", "apikeyvalue", "token"} and not values:
+                target = "openwaters"
+            else:
+                continue
+            if isinstance(candidate, str) and candidate.strip():
+                values[target] = candidate.strip()
     elif isinstance(content, str):
-        value = content
+        values["openwaters"] = content.strip()
 
-    if not isinstance(value, str) or not value.strip():
+    openwaters_env = os.getenv("OPENWATERS_API_KEY")
+    aisstream_env = os.getenv("AISSTREAM_API_KEY")
+    if openwaters_env and openwaters_env.strip():
+        values["openwaters"] = openwaters_env.strip()
+    if aisstream_env and aisstream_env.strip():
+        values["aisstream"] = aisstream_env.strip()
+    return values
+
+
+def load_api_key(path: Path = API_KEY_FILE) -> str:
+    """兼容旧调用：只读取 Open Waters Token。"""
+
+    value = load_api_keys(path).get("openwaters")
+    if not value:
         raise ValueError(
             f"{path} must contain an Open Waters token, for example: OpenWaters: <token>"
         )
-    return value.strip()
+    return value
 
 
 def _get(mapping: Any, *names: str) -> Any:
@@ -126,6 +157,163 @@ def _integer(value: Any) -> int | None:
     return int(number) if number is not None else None
 
 
+def _clean_text(value: Any) -> str | None:
+    """清洗 AIS 文本字段：AIS 用定长字段，船名常带尾随空格或 '@' 填充。"""
+
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("@", " ").strip()
+    return cleaned or None
+
+
+def vessel_type_details(value: Any) -> tuple[int | None, str]:
+    """把 AIS 船型编码归并为适合地图筛选的船型类别。"""
+
+    code = _integer(value)
+    if code is None and isinstance(value, str):
+        text = value.strip().casefold()
+        text_types = {
+            "fishing": "捕捞船", "fishing vessel": "捕捞船",
+            "tug": "拖船", "tugboat": "拖船",
+            "passenger": "客船", "passenger vessel": "客船", "ferry": "客船",
+            "cargo": "货船", "cargo vessel": "货船", "container": "货船",
+            "tanker": "油轮", "oil tanker": "油轮",
+            "pilot": "引航船", "pilot vessel": "引航船",
+            "rescue": "搜救船", "search and rescue": "搜救船",
+            "service": "服务船", "supply": "服务船",
+            "sailing": "帆船", "sailboat": "帆船", "yacht": "游艇",
+            "military": "军舰", "navy": "军舰",
+        }
+        if text in text_types:
+            return None, text_types[text]
+    if code is None:
+        return None, "未知类型"
+    if code == 0:
+        return code, "未知类型"
+    # 20–29 是地效翼船（WIG），归入高速船一类。
+    if 20 <= code <= 29:
+        return code, "高速船"
+    if code == 30:
+        return code, "捕捞船"
+    # 31、32 是拖带作业；52 是 Tug（拖船），三者都归“拖船”。
+    if code in (31, 32, 52):
+        return code, "拖船"
+    if code == 33:
+        return code, "疏浚/水下作业"
+    if code == 34:
+        return code, "潜水作业"
+    if code == 35:
+        return code, "军舰"
+    if code == 36:
+        return code, "帆船"
+    if code == 37:
+        return code, "游艇"
+    if 40 <= code <= 49:
+        return code, "高速船"
+    if code == 50:
+        return code, "引航船"
+    if code == 51:
+        return code, "搜救船"
+    # 53 港口拖驳、54 防污、55 执法、58 医疗、59 非战斗舰等，归“服务船”。
+    if 53 <= code <= 59:
+        return code, "服务船"
+    if 60 <= code <= 69:
+        return code, "客船"
+    if 70 <= code <= 79:
+        return code, "货船"
+    if 80 <= code <= 89:
+        return code, "油轮"
+    # 其余（1–19 预留、38–39 预留、90–99 其他）统一归“其他船舶”。
+    return code, "其他船舶"
+
+
+def infer_vessel_type_from_name(name: Any) -> str | None:
+    """从船名中的常见关键词推断类别，作为 AIS 静态编码缺失时的补充。"""
+
+    if not isinstance(name, str):
+        return None
+    text = name.strip().casefold()
+    if not text:
+        return None
+    patterns = (
+        ("油轮", ("tanker", "oil", "lng", "lpg", "chemical", "油轮")),
+        ("捕捞船", ("fishing", "fish", "trawler", "渔", "捕捞")),
+        ("拖船", ("tug", "towboat", "towing", "拖轮", "拖船")),
+        ("疏浚/水下作业", ("dredg", "dredger", "挖泥", "疏浚")),
+        ("搜救船", ("search and rescue", "rescue", "sar", "搜救")),
+        ("引航船", ("pilot", "引航")),
+        ("客船", ("passenger", "ferry", "cruise", "客船", "渡轮")),
+        ("货船", ("cargo", "container", "bulk", "freight", "货船", "集装箱")),
+        ("游艇", ("yacht", "游艇")),
+        ("帆船", ("sailboat", "sailing", "帆船")),
+        ("服务船", ("service", "supply", "tender", "workboat", "港务")),
+        ("军舰", ("military", "navy", "patrol", "海军")),
+    )
+    def contains_keyword(keyword: str) -> bool:
+        if keyword.isascii():
+            return re.search(rf"(?<![a-z]){re.escape(keyword)}(?![a-z])", text) is not None
+        return keyword in text
+
+    for label, keywords in patterns:
+        if any(contains_keyword(keyword) for keyword in keywords):
+            return label
+    return None
+
+
+def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """解析静态报文（ShipStaticData / StaticDataReport），提取 MMSI、船名和船型。"""
+
+    message = payload.get("Message") or {}
+    metadata = payload.get("MetaData") or payload.get("Metadata") or {}
+
+    ship_static = _get(message, "ShipStaticData")
+    class_b_report = _get(message, "StaticDataReport")
+
+    if isinstance(ship_static, dict):
+        # Class A 完整静态报文（type 5）。
+        static = ship_static
+        mmsi = _integer(_get(static, "UserID", "Mmsi", "MMSI") or _get(metadata, "MMSI", "mmsi"))
+        name = _clean_text(_get(static, "Name", "ShipName")) or _clean_text(
+            _get(metadata, "ShipName", "shipName", "name")
+        )
+        raw_type = _get(static, "Type", "ShipType", "ShipTypeCode")
+    elif isinstance(class_b_report, dict):
+        # Class B 静态报文（type 24）分两部分发送：
+        #   Part A 只有船名（ReportA.Name），Part B 才有船型（ReportB.ShipType）。
+        # 所以每条 type 24 往往只带其中一半，另一半字段为空，需要分别处理。
+        report_a = _get(class_b_report, "ReportA") or {}
+        report_b = _get(class_b_report, "ReportB") or {}
+        mmsi = _integer(
+            _get(class_b_report, "UserID", "Mmsi", "MMSI") or _get(metadata, "MMSI", "mmsi")
+        )
+        name = _clean_text(_get(report_a, "Name")) or _clean_text(
+            _get(metadata, "ShipName", "shipName", "name")
+        )
+        # 仅当 Part B 标记为有效时才信任其中的船型编码。
+        raw_type = _get(report_b, "ShipType", "Type") if _get(report_b, "Valid") is True else None
+    else:
+        return None
+
+    if mmsi is None:
+        return None
+    if raw_type is None:
+        raw_type = _get(metadata, "ShipType", "shipType", "ship_type")
+    code, label = vessel_type_details(raw_type)
+    source = "ais" if label != "未知类型" else "unknown"
+    if source == "unknown":
+        inferred = infer_vessel_type_from_name(name)
+        if inferred:
+            label = inferred
+            source = "name"
+    return {
+        "mmsi": mmsi,
+        "vesselTypeCode": code,
+        "vesselType": label,
+        "vesselTypeSource": source,
+        "receivedAt": time.time(),
+    }
+
+
 def normalize_position(payload: dict[str, Any]) -> dict[str, Any] | None:
     """把 Open Waters 兼容流的 PositionReport 转成网页使用的简化船位对象。"""
 
@@ -155,29 +343,338 @@ def normalize_position(payload: dict[str, Any]) -> dict[str, Any] | None:
     if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
         return None
 
+    # ExtendedClassBPositionReport（type 19）自身带 Name，优先使用；否则取元数据。
+    name = (
+        _clean_text(_get(position, "Name", "ShipName"))
+        or _clean_text(_get(metadata, "ShipName", "shipName", "name"))
+        or "Unknown vessel"
+    )
+    raw_type = _get(position, "Type", "ShipType", "ShipTypeCode")
+    if raw_type is None:
+        raw_type = _get(metadata, "ShipType", "shipType", "ship_type")
+    vessel_type_code, vessel_type = vessel_type_details(raw_type)
+    vessel_type_source = "ais" if vessel_type != "未知类型" else "unknown"
+    if vessel_type_source == "unknown":
+        inferred = infer_vessel_type_from_name(name)
+        if inferred:
+            vessel_type = inferred
+            vessel_type_source = "name"
     timestamp = (
         _get(metadata, "time_utc", "timestamp")
         or _get(position, "Timestamp")
     )
+    raw_sog = _number(_get(position, "Sog", "SOG"))
+    sog = raw_sog if raw_sog is not None and 0 <= raw_sog <= MAX_AIS_SOG else None
+    raw_cog = _number(_get(position, "Cog", "COG"))
+    cog = raw_cog if raw_cog is not None and 0 <= raw_cog < 360 else None
+    raw_heading = _number(_get(position, "TrueHeading", "Heading"))
+    heading = raw_heading if raw_heading is not None and 0 <= raw_heading < 360 else None
+    raw_nav_status = _integer(_get(position, "NavigationalStatus", "NavStatus"))
+    nav_status = raw_nav_status if raw_nav_status is not None and 0 <= raw_nav_status <= 15 else None
     return {
         "mmsi": mmsi,
-        "name": _get(metadata, "ShipName", "shipName", "name") or "Unknown vessel",
+        "name": name,
         "latitude": latitude,
         "longitude": longitude,
-        "sog": _number(_get(position, "Sog", "SOG")),
-        "cog": _number(_get(position, "Cog", "COG")),
-        "heading": _number(_get(position, "TrueHeading", "Heading")),
-        "navStatus": _integer(_get(position, "NavigationalStatus", "NavStatus")),
+        "sog": sog,
+        "sogInputStatus": "有效" if sog is not None else ("缺失" if raw_sog is None else "越界"),
+        "cog": cog,
+        "cogInputStatus": "有效" if cog is not None else ("缺失" if raw_cog is None else "越界"),
+        "heading": heading,
+        "headingInputStatus": "有效" if heading is not None else ("缺失" if raw_heading is None else "越界"),
+        "navStatus": nav_status,
+        "vesselTypeCode": vessel_type_code,
+        "vesselType": vessel_type,
+        "vesselTypeSource": vessel_type_source,
         "messageType": message_type,
         "timestamp": timestamp,
         "receivedAt": time.time(),
     }
 
 
-def app_status(app: web.Application, state: str, detail: str = "") -> None:
+def _is_known_type(vessel: dict[str, Any]) -> bool:
+    return vessel.get("vesselType") not in (None, "", "未知类型")
+
+
+# 船型来源的可信度排序：AIS 静态编码 > 船名关键词推断 > 未知。
+# 缓存只会被同级或更可信的来源覆盖，避免可靠的 AIS 船型被弱推断盖掉。
+TYPE_SOURCE_RANK = {"ais": 2, "name": 1, "unknown": 0}
+
+
+def remember_vessel_type(app: web.Application, vessel: dict[str, Any]) -> None:
+    """把已判明的船型写入全局缓存，按 MMSI 记忆，与数据源无关。"""
+
+    if not _is_known_type(vessel):
+        return
+    mmsi = vessel.get("mmsi")
+    if mmsi is None:
+        return
+    source = vessel.get("vesselTypeSource", "ais")
+    cache = app["vessel_types"]
+    existing = cache.get(mmsi)
+    if existing is not None and (
+        TYPE_SOURCE_RANK.get(existing.get("vesselTypeSource"), 0)
+        > TYPE_SOURCE_RANK.get(source, 0)
+    ):
+        return
+    cache[mmsi] = {
+        "vesselTypeCode": vessel.get("vesselTypeCode"),
+        "vesselType": vessel["vesselType"],
+        "vesselTypeSource": source,
+        "receivedAt": time.time(),
+    }
+
+
+def apply_cached_type(app: web.Application, vessel: dict[str, Any]) -> dict[str, Any]:
+    """当前记录仍为未知时，用全局缓存里记忆的船型兜底填充。"""
+
+    if _is_known_type(vessel):
+        return vessel
+    cached = app["vessel_types"].get(vessel.get("mmsi"))
+    if cached is not None and _is_known_type(cached):
+        vessel["vesselTypeCode"] = cached["vesselTypeCode"]
+        vessel["vesselType"] = cached["vesselType"]
+        vessel["vesselTypeSource"] = cached["vesselTypeSource"]
+    return vessel
+
+
+def _best_known_static(app: web.Application, mmsi: int) -> dict[str, Any] | None:
+    """跨所有数据源查找已判明船型的静态报文，优先 AIS 编码来源。"""
+
+    best: dict[str, Any] | None = None
+    best_rank = -1
+    for source_records in app["source_static"].values():
+        candidate = source_records.get(mmsi)
+        if candidate is None or not _is_known_type(candidate):
+            continue
+        rank = TYPE_SOURCE_RANK.get(candidate.get("vesselTypeSource"), 0)
+        if rank > best_rank:
+            best, best_rank = candidate, rank
+    return best
+
+
+def merge_source_vessels(app: web.Application, mmsi: int) -> dict[str, Any] | None:
+    """按 MMSI 合并两个数据源，并给航速生成交叉校验结果。"""
+
+    records = [
+        record
+        for source_records in app["source_vessels"].values()
+        if (record := source_records.get(mmsi)) is not None
+    ]
+    if not records:
+        return None
+    records.sort(key=lambda record: record.get("receivedAt", 0), reverse=True)
+    latest = records[0]
+    merged = dict(latest)
+    merged["dataSources"] = sorted({record["dataSource"] for record in records})
+    merged["sourceTimestamps"] = {
+        record["dataSource"]: record.get("receivedAt") for record in records
+    }
+    for record in records:
+        if _is_known_type(record):
+            merged["vesselType"] = record["vesselType"]
+            merged["vesselTypeCode"] = record.get("vesselTypeCode")
+            merged["vesselTypeSource"] = record.get("vesselTypeSource", "ais")
+            break
+    else:
+        # 两个数据源的实时记录都没有船型时，用全局缓存里记忆的类型兜底。
+        cached = app["vessel_types"].get(mmsi)
+        if cached is not None and _is_known_type(cached):
+            merged["vesselType"] = cached["vesselType"]
+            merged["vesselTypeCode"] = cached["vesselTypeCode"]
+            merged["vesselTypeSource"] = cached["vesselTypeSource"]
+
+    speed_by_source = {
+        record["dataSource"]: record["sog"]
+        for record in records
+        if record.get("sog") is not None
+    }
+    merged["sogBySource"] = speed_by_source
+    valid_speeds = list(speed_by_source.values())
+    if merged.get("sog") is None and valid_speeds:
+        merged["sog"] = next(
+            record["sog"] for record in records if record.get("sog") is not None
+        )
+    if len(valid_speeds) < 2:
+        merged["sogValidation"] = "单一来源"
+        merged["sogValidationDetail"] = "暂时只有一个数据源提供有效航速"
+    else:
+        speed_delta = max(valid_speeds) - min(valid_speeds)
+        recent_records = [
+            record for record in records
+            if record.get("sog") is not None
+            and latest.get("receivedAt", 0) - record.get("receivedAt", 0) <= SOURCE_COMPARE_SECONDS
+        ]
+        recent_speeds = [record["sog"] for record in recent_records]
+        if len(recent_speeds) < 2:
+            merged["sogValidation"] = "时间错开"
+            merged["sogValidationDetail"] = "两个数据源的最近航速时间超过 5 分钟"
+        else:
+            tolerance = max(2.0, max(recent_speeds) * 0.35)
+            merged["sogValidation"] = "一致" if speed_delta <= tolerance else "有差异"
+            merged["sogValidationDetail"] = (
+                f"数据源差值 {speed_delta:.1f} kn（允许误差 {tolerance:.1f} kn）"
+            )
+    return merged
+
+
+def load_vessel_type_cache(path: Path = VESSEL_TYPE_CACHE_FILE) -> dict[int, dict[str, Any]]:
+    """从磁盘读取上次保存的船型缓存，丢弃超过 TTL 的条目。"""
+
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read vessel type cache %s: %s", path, exc)
+        return {}
+    cutoff = time.time() - VESSEL_TYPE_TTL
+    cache: dict[int, dict[str, Any]] = {}
+    entries = raw.get("vesselTypes", {}) if isinstance(raw, dict) else {}
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        mmsi = _integer(key)
+        received = _number(entry.get("receivedAt")) or 0.0
+        label = entry.get("vesselType")
+        if mmsi is None or received < cutoff or label in (None, "", "未知类型"):
+            continue
+        cache[mmsi] = {
+            "vesselTypeCode": entry.get("vesselTypeCode"),
+            "vesselType": label,
+            "vesselTypeSource": entry.get("vesselTypeSource", "ais"),
+            "receivedAt": received,
+        }
+    logger.info("Loaded %d cached vessel types from %s", len(cache), path)
+    return cache
+
+
+def save_vessel_type_cache(app: web.Application, path: Path = VESSEL_TYPE_CACHE_FILE) -> None:
+    """把内存中的船型缓存原子写入磁盘，供下次启动恢复。"""
+
+    cache = app.get("vessel_types") or {}
+    payload = {
+        "savedAt": time.time(),
+        "vesselTypes": {str(mmsi): entry for mmsi, entry in cache.items()},
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("Failed to write vessel type cache %s: %s", path, exc)
+
+
+def prune_source_vessels(app: web.Application, now: float) -> None:
+    """清理两个数据源各自的过期位置，并同步删除合并缓存。"""
+
+    for source_records in app["source_vessels"].values():
+        expired = [
+            mmsi for mmsi, vessel in source_records.items()
+            if now - vessel.get("receivedAt", now) > STALE_AFTER_SECONDS
+        ]
+        for mmsi in expired:
+            del source_records[mmsi]
+    for source_records in app["source_static"].values():
+        expired = [
+            mmsi for mmsi, vessel in source_records.items()
+            if now - vessel.get("receivedAt", now) > 6 * STALE_AFTER_SECONDS
+        ]
+        for mmsi in expired:
+            del source_records[mmsi]
+    for mmsi in list(app["vessels"]):
+        if not any(mmsi in records for records in app["source_vessels"].values()):
+            del app["vessels"][mmsi]
+    # 全局船型缓存单独按更长的 TTL 过期，船舶位置清掉后船型仍短期保留。
+    type_cutoff = now - VESSEL_TYPE_TTL
+    for mmsi in [
+        mmsi for mmsi, entry in app["vessel_types"].items()
+        if entry.get("receivedAt", now) < type_cutoff
+    ]:
+        del app["vessel_types"][mmsi]
+    # 每隔 VESSEL_TYPE_SAVE_INTERVAL 把船型缓存写一次盘。
+    if now - app.get("vessel_types_saved_at", 0.0) > VESSEL_TYPE_SAVE_INTERVAL:
+        app["vessel_types_saved_at"] = now
+        save_vessel_type_cache(app)
+
+
+async def accept_position(app: web.Application, vessel: dict[str, Any], source: str) -> None:
+    vessel = dict(vessel)
+    vessel["dataSource"] = source
+    mmsi = vessel["mmsi"]
+    # 扩展 Class B 位置报文自身可能带船型，先记入全局缓存。
+    remember_vessel_type(app, vessel)
+    # 用任意数据源的静态报文补充船型（AIS 编码优先），不再局限于本数据源。
+    static = _best_known_static(app, mmsi)
+    if static is not None and (not _is_known_type(vessel) or static.get("vesselTypeSource") == "ais"):
+        vessel.update({
+            key: static[key]
+            for key in ("vesselTypeCode", "vesselType", "vesselTypeSource")
+            if key in static
+        })
+    # 仍为未知时，用全局缓存里记忆的历史船型兜底。
+    apply_cached_type(app, vessel)
+    app["source_vessels"][source][mmsi] = vessel
+    merged = merge_source_vessels(app, mmsi)
+    if merged is not None:
+        app["vessels"][mmsi] = merged
+        await broadcast(app, {"type": "position", "vessel": merged})
+
+
+async def accept_static(app: web.Application, static: dict[str, Any], source: str) -> None:
+    static = dict(static)
+    static["dataSource"] = source
+    mmsi = static["mmsi"]
+    # type 24 的 Part A 只带船名、不带船型。若之前已从 Part B 或 type 5 判明过船型，
+    # 不要让这条只有船名的报文把已知船型覆盖成“未知类型”。
+    existing = app["source_static"][source].get(mmsi)
+    if existing is not None and _is_known_type(existing) and not _is_known_type(static):
+        static["vesselTypeCode"] = existing.get("vesselTypeCode")
+        static["vesselType"] = existing["vesselType"]
+        static["vesselTypeSource"] = existing.get("vesselTypeSource", "ais")
+    app["source_static"][source][mmsi] = static
+    remember_vessel_type(app, static)
+    type_fields = {
+        key: static[key]
+        for key in ("vesselTypeCode", "vesselType", "vesselTypeSource")
+        if key in static
+    }
+    for source_records in app["source_vessels"].values():
+        current = source_records.get(mmsi)
+        if current is not None and (static["vesselType"] != "未知类型" or not _is_known_type(current)):
+            current.update(type_fields)
+    merged = merge_source_vessels(app, mmsi)
+    if merged is not None:
+        app["vessels"][mmsi] = merged
+        await broadcast(app, {"type": "position", "vessel": merged})
+
+
+def app_status(
+    app: web.Application, state: str, detail: str = "", source: str | None = None
+) -> None:
     # 这里更新原有字典，而不是在服务启动后替换 app 的状态对象，
     # 这样可以避免 aiohttp 的 application state 警告。
-    app["status"].update({"state": state, "detail": detail, "updatedAt": time.time()})
+    if source is not None:
+        app["source_status"][source] = {"state": state, "detail": detail}
+    states = [item["state"] for item in app["source_status"].values()]
+    if states and any(item == "connected" for item in states):
+        aggregate_state = "connected"
+    elif any(item == "reconnecting" for item in states):
+        aggregate_state = "reconnecting"
+    elif any(item == "connecting" for item in states):
+        aggregate_state = "connecting"
+    else:
+        aggregate_state = state
+    app["status"].update(
+        {
+            "state": aggregate_state,
+            "detail": detail,
+            "updatedAt": time.time(),
+            "sources": dict(app["source_status"]),
+        }
+    )
 
 
 async def broadcast(app: web.Application, message: dict[str, Any]) -> None:
@@ -196,21 +693,22 @@ async def broadcast(app: web.Application, message: dict[str, Any]) -> None:
         clients.discard(client)
 
 
-async def ais_stream_loop(app: web.Application) -> None:
-    """保持 Open Waters AIS 长连接；网络异常时自动重连。"""
+async def ais_source_loop(
+    app: web.Application, source: str, url: str, api_key: str
+) -> None:
+    """保持一个 AIS 数据源长连接；网络异常时只重连该数据源。"""
 
-    api_key = load_api_key()
     delay = 1
     last_prune = 0.0
     while True:
         try:
             # 建立连接并发送订阅范围。兼容接口的 BoundingBoxes 顺序是
-            # [纬度, 经度]，FilterMessageTypes 限制为位置报告。
-            app_status(app, "connecting")
+            # [纬度, 经度]，FilterMessageTypes 同时订阅位置和静态船型报告。
+            app_status(app, "connecting", source=source)
             await broadcast(app, {"type": "status", "status": app["status"]})
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(
-                    OPENWATERS_URL,
+                    url,
                     compress=15,
                     heartbeat=30,
                     max_msg_size=4 * 1024 * 1024,
@@ -219,11 +717,11 @@ async def ais_stream_loop(app: web.Application) -> None:
                         {
                             "APIKey": api_key,
                             "BoundingBoxes": SOUTH_CHINA_SEA_BBOX,
-                            "FilterMessageTypes": POSITION_MESSAGE_TYPES,
+                            "FilterMessageTypes": AIS_MESSAGE_TYPES,
                         }
                     )
                     delay = 1
-                    app_status(app, "connected")
+                    app_status(app, "connected", source=source)
                     await broadcast(app, {"type": "status", "status": app["status"]})
 
                     async for message in upstream:
@@ -233,36 +731,40 @@ async def ais_stream_loop(app: web.Application) -> None:
                             try:
                                 payload = json.loads(message.data)
                             except json.JSONDecodeError:
-                                logger.warning("Received non-JSON Open Waters message")
+                                logger.warning("Received non-JSON %s message", source)
+                                continue
+                            static = normalize_static(payload)
+                            if static is not None:
+                                await accept_static(app, static, source)
                                 continue
                             vessel = normalize_position(payload)
                             if vessel is None:
                                 continue
-                            app["vessels"][vessel["mmsi"]] = vessel
+                            await accept_position(app, vessel, source)
                             # 定期清理长时间没有更新的船，避免缓存一直增大。
                             now = time.time()
                             if now - last_prune > 60:
-                                expired = [
-                                    mmsi
-                                    for mmsi, cached in app["vessels"].items()
-                                    if now - cached["receivedAt"] > STALE_AFTER_SECONDS
-                                ]
-                                for mmsi in expired:
-                                    del app["vessels"][mmsi]
+                                prune_source_vessels(app, now)
                                 last_prune = now
-                            await broadcast(app, {"type": "position", "vessel": vessel})
                         elif message.type == aiohttp.WSMsgType.ERROR:
-                            raise upstream.exception() or ConnectionError("AISStream error")
+                            raise upstream.exception() or ConnectionError(f"{source} error")
                         elif message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
-                            raise ConnectionError("AISStream connection closed")
+                            raise ConnectionError(f"{source} connection closed")
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # 长连接运行时出现短暂异常是正常情况
-            logger.warning("Open Waters connection failed: %s", exc)
-            app_status(app, "reconnecting", str(exc))
+            logger.warning("%s connection failed: %s", source, exc)
+            app_status(app, "reconnecting", detail=str(exc), source=source)
             await broadcast(app, {"type": "status", "status": app["status"]})
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
+
+
+async def ais_stream_loop(app: web.Application) -> None:
+    """兼容旧入口：只运行 Open Waters 数据源。"""
+
+    api_key = load_api_key()
+    await ais_source_loop(app, "openwaters", OPENWATERS_URL, api_key)
 
 
 async def index(request: web.Request) -> web.StreamResponse:
@@ -303,17 +805,35 @@ async def browser_ws(request: web.Request) -> web.WebSocketResponse:
 
 async def on_startup(app: web.Application) -> None:
     # 在 HTTP 服务启动前先验证 Token 文件；Token 本身不会被记录或发送给浏览器。
-    load_api_key()
-    app["ais_task"] = asyncio.create_task(ais_stream_loop(app))
+    keys = load_api_keys()
+    source_configs = (
+        ("openwaters", OPENWATERS_URL),
+        ("aisstream", AISSTREAM_URL),
+    )
+    app["ais_tasks"] = []
+    for source, url in source_configs:
+        api_key = keys.get(source)
+        if not api_key:
+            logger.warning("%s API key is not configured; source disabled", source)
+            continue
+        app["source_status"][source] = {"state": "starting", "detail": ""}
+        app["ais_tasks"].append(asyncio.create_task(ais_source_loop(app, source, url, api_key)))
+    if not app["ais_tasks"]:
+        raise ValueError("No AIS source API key configured")
+    app_status(app, "starting")
 
 
 async def on_cleanup(app: web.Application) -> None:
     """服务退出时取消 AIS 后台任务，正常关闭长连接。"""
 
-    task: asyncio.Task[None] = app["ais_task"]
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    tasks: list[asyncio.Task[None]] = app.get("ais_tasks", [])
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    # 退出前把最新的船型缓存落盘。
+    save_vessel_type_cache(app)
 
 
 def create_app() -> web.Application:
@@ -322,6 +842,12 @@ def create_app() -> web.Application:
     app = web.Application()
     app["clients"] = set()
     app["vessels"] = {}
+    # 启动时从磁盘恢复上次学到的船型，避免重启后又变回大片“未知类型”。
+    app["vessel_types"] = load_vessel_type_cache()
+    app["vessel_types_saved_at"] = time.time()
+    app["source_vessels"] = {"openwaters": {}, "aisstream": {}}
+    app["source_static"] = {"openwaters": {}, "aisstream": {}}
+    app["source_status"] = {}
     app["status"] = {}
     app_status(app, "starting")
     app.router.add_get("/", index)
