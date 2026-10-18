@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>HiFleet 底图（本地代理）</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <style>
+      html, body, #map { height: 100%; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div id="map" role="application" aria-label="HiFleet 底图"></div>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <script>
+      // 与 HiFleet 网页一致：Web 墨卡托、256px 瓦片、层级 2-18。
+      const opts = { minZoom: 2, maxZoom: 18, attribution: '底图 &copy; HiFleet' };
+      const layers = {
+        '地图（中文）': L.tileLayer('/tiles/street-zh/{z}/{x}/{y}.png', opts),
+        '地图（英文）': L.tileLayer('/tiles/street-en/{z}/{x}/{y}.png', opts),
+        '卫星（中文注记）': L.tileLayer('/tiles/sat-zh/{z}/{x}/{y}.png', opts),
+        '卫星（英文注记）': L.tileLayer('/tiles/sat-en/{z}/{x}/{y}.png', opts),
+      };
+      const map = L.map('map', { minZoom: 2, maxZoom: 18, worldCopyJump: true })
+        .setView([13, 109], 5);
+      layers['地图（中文）'].addTo(map);
+      L.control.layers(layers).addTo(map);
+      L.control.scale({ imperial: false }).addTo(map);
+    </script>
+  </body>
+</html>

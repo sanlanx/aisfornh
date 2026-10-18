@@ -20,6 +20,9 @@ import aiohttp
 from aiohttp import web
 import yaml
 
+from hifleet import hifleet_tiles
+from hifleet.hifleet_info import ShipInfoStore, valid_imo
+
 
 # 项目根目录。网页文件和默认的 apikey.yaml 都放在这里。
 BASE_DIR = Path(__file__).resolve().parent
@@ -261,7 +264,7 @@ def infer_vessel_type_from_name(name: Any) -> str | None:
 
 
 def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """解析静态报文（ShipStaticData / StaticDataReport），提取 MMSI、船名和船型。"""
+    """解析静态报文（ShipStaticData / StaticDataReport），提取 MMSI、IMO、船名和船型。"""
 
     message = payload.get("Message") or {}
     metadata = payload.get("MetaData") or payload.get("Metadata") or {}
@@ -277,6 +280,10 @@ def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
             _get(metadata, "ShipName", "shipName", "name")
         )
         raw_type = _get(static, "Type", "ShipType", "ShipTypeCode")
+        # IMO 只有 type 5 才有；没有 IMO 的船按规范填 0，校验位不对的视为录入错误丢弃。
+        imo = valid_imo(_get(static, "ImoNumber", "IMO"))
+        call_sign = _clean_text(_get(static, "CallSign", "Callsign"))
+        destination = _clean_text(_get(static, "Destination"))
     elif isinstance(class_b_report, dict):
         # Class B 静态报文（type 24）分两部分发送：
         #   Part A 只有船名（ReportA.Name），Part B 才有船型（ReportB.ShipType）。
@@ -291,6 +298,8 @@ def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
         )
         # 仅当 Part B 标记为有效时才信任其中的船型编码。
         raw_type = _get(report_b, "ShipType", "Type") if _get(report_b, "Valid") is True else None
+        imo = destination = None
+        call_sign = _clean_text(_get(report_b, "CallSign")) if _get(report_b, "Valid") is True else None
     else:
         return None
 
@@ -307,6 +316,9 @@ def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
             source = "name"
     return {
         "mmsi": mmsi,
+        "imo": imo,
+        "callSign": call_sign,
+        "destination": destination,
         "vesselTypeCode": code,
         "vesselType": label,
         "vesselTypeSource": source,
@@ -396,9 +408,48 @@ def _is_known_type(vessel: dict[str, Any]) -> bool:
     return vessel.get("vesselType") not in (None, "", "未知类型")
 
 
-# 船型来源的可信度排序：AIS 静态编码 > 船名关键词推断 > 未知。
-# 缓存只会被同级或更可信的来源覆盖，避免可靠的 AIS 船型被弱推断盖掉。
-TYPE_SOURCE_RANK = {"ais": 2, "name": 1, "unknown": 0}
+# 船型来源的可信度排序：HiFleet 按 MMSI 查到的船型 > AIS 静态编码 > 船名关键词推断 > 未知。
+# 缓存只会被同级或更可信的来源覆盖，避免可靠的船型被弱推断盖掉。
+TYPE_SOURCE_RANK = {"hifleet": 3, "ais": 2, "name": 1, "unknown": 0}
+# 静态报文里按 MMSI 记住的身份字段。
+VESSEL_ID_FIELDS = ("imo", "callSign", "destination")
+
+
+def _type_rank(vessel: dict[str, Any] | None) -> int:
+    if vessel is None or not _is_known_type(vessel):
+        return -1
+    return TYPE_SOURCE_RANK.get(vessel.get("vesselTypeSource"), 0)
+
+
+def remember_vessel_ids(app: web.Application, static: dict[str, Any]) -> None:
+    """按 MMSI 记住静态报文里的 IMO、呼号、目的港。"""
+
+    fields = {key: static[key] for key in VESSEL_ID_FIELDS if static.get(key) is not None}
+    if not fields:
+        return
+    mmsi = static["mmsi"]
+    entry = app["vessel_ids"].setdefault(mmsi, {})
+    entry.update(fields)
+    entry["receivedAt"] = time.time()
+
+
+def apply_hifleet_info(app: web.Application, vessel: dict[str, Any]) -> None:
+    """如果 HiFleet 档案里有这个 MMSI，用它的船型覆盖 AIS 船型；缓存里没有就排队去查。"""
+
+    store: ShipInfoStore = app["ship_info"]
+    store.request(vessel.get("mmsi"))
+    info = store.get(vessel.get("mmsi"))
+    if info is None or info.get("status") != "ok":
+        return
+    vessel["hifleetType"] = info.get("hifleetSubtype") or info.get("hifleetType")
+    # AIS 没播 IMO / 呼号时（如 Class B 小船），用 HiFleet 档案补上。
+    for key in ("imo", "callSign"):
+        if vessel.get(key) is None and info.get(key) is not None:
+            vessel[key] = info[key]
+    if info.get("vesselType"):
+        vessel["vesselType"] = info["vesselType"]
+        vessel["vesselTypeSource"] = "hifleet"
+        remember_vessel_type(app, vessel)
 
 
 def remember_vessel_type(app: web.Application, vessel: dict[str, Any]) -> None:
@@ -476,13 +527,17 @@ def merge_source_vessels(app: web.Application, mmsi: int) -> dict[str, Any] | No
             merged["vesselTypeCode"] = record.get("vesselTypeCode")
             merged["vesselTypeSource"] = record.get("vesselTypeSource", "ais")
             break
-    else:
-        # 两个数据源的实时记录都没有船型时，用全局缓存里记忆的类型兜底。
-        cached = app["vessel_types"].get(mmsi)
-        if cached is not None and _is_known_type(cached):
-            merged["vesselType"] = cached["vesselType"]
-            merged["vesselTypeCode"] = cached["vesselTypeCode"]
-            merged["vesselTypeSource"] = cached["vesselTypeSource"]
+    # 实时记录没有船型，或全局缓存里有更可信的来源（如重启前查到的 HiFleet 船型）时，
+    # 用缓存里记忆的类型。
+    cached = app["vessel_types"].get(mmsi)
+    if _type_rank(cached) > _type_rank(merged):
+        merged["vesselType"] = cached["vesselType"]
+        merged["vesselTypeCode"] = cached["vesselTypeCode"]
+        merged["vesselTypeSource"] = cached["vesselTypeSource"]
+    # IMO 等身份字段来自静态报文；HiFleet 档案里有这个 MMSI 时以它的船型为准。
+    ids = app["vessel_ids"].get(mmsi, {})
+    merged.update({key: ids[key] for key in VESSEL_ID_FIELDS if key in ids})
+    apply_hifleet_info(app, merged)
 
     speed_by_source = {
         record["dataSource"]: record["sog"]
@@ -550,13 +605,39 @@ def load_vessel_type_cache(path: Path = VESSEL_TYPE_CACHE_FILE) -> dict[int, dic
     return cache
 
 
+def load_vessel_ids(path: Path = VESSEL_TYPE_CACHE_FILE) -> dict[int, dict[str, Any]]:
+    """读取上次保存的 MMSI → IMO/呼号/目的港，丢弃超过 TTL 的条目。"""
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = raw.get("vesselIds") if isinstance(raw, dict) else None
+    cutoff = time.time() - VESSEL_TYPE_TTL
+    ids: dict[int, dict[str, Any]] = {}
+    for key, entry in (entries or {}).items():
+        mmsi = _integer(key)
+        if mmsi is None or not isinstance(entry, dict):
+            continue
+        received = _number(entry.get("receivedAt")) or 0.0
+        if received < cutoff:
+            continue
+        fields = {k: entry[k] for k in VESSEL_ID_FIELDS if entry.get(k) is not None}
+        if "imo" in fields and valid_imo(fields["imo"]) is None:
+            del fields["imo"]
+        if fields:
+            ids[mmsi] = {**fields, "receivedAt": received}
+    return ids
+
+
 def save_vessel_type_cache(app: web.Application, path: Path = VESSEL_TYPE_CACHE_FILE) -> None:
-    """把内存中的船型缓存原子写入磁盘，供下次启动恢复。"""
+    """把内存中的船型缓存和 MMSI → IMO 映射原子写入磁盘，供下次启动恢复。"""
 
     cache = app.get("vessel_types") or {}
     payload = {
         "savedAt": time.time(),
         "vesselTypes": {str(mmsi): entry for mmsi, entry in cache.items()},
+        "vesselIds": {str(mmsi): entry for mmsi, entry in (app.get("vessel_ids") or {}).items()},
     }
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -594,6 +675,11 @@ def prune_source_vessels(app: web.Application, now: float) -> None:
         if entry.get("receivedAt", now) < type_cutoff
     ]:
         del app["vessel_types"][mmsi]
+    for mmsi in [
+        mmsi for mmsi, entry in app["vessel_ids"].items()
+        if entry.get("receivedAt", now) < type_cutoff
+    ]:
+        del app["vessel_ids"][mmsi]
     # 每隔 VESSEL_TYPE_SAVE_INTERVAL 把船型缓存写一次盘。
     if now - app.get("vessel_types_saved_at", 0.0) > VESSEL_TYPE_SAVE_INTERVAL:
         app["vessel_types_saved_at"] = now
@@ -636,6 +722,7 @@ async def accept_static(app: web.Application, static: dict[str, Any], source: st
         static["vesselTypeSource"] = existing.get("vesselTypeSource", "ais")
     app["source_static"][source][mmsi] = static
     remember_vessel_type(app, static)
+    remember_vessel_ids(app, static)
     type_fields = {
         key: static[key]
         for key in ("vesselTypeCode", "vesselType", "vesselTypeSource")
@@ -767,6 +854,51 @@ async def ais_stream_loop(app: web.Application) -> None:
     await ais_source_loop(app, "openwaters", OPENWATERS_URL, api_key)
 
 
+# Esri 的 arcgisonline 瓦片由后端转发：浏览器走系统代理时，Akamai 会对代理出口 IP
+# 返回 403 Access Denied（浏览器里表现为图层全空、只剩深蓝背景）。只允许下面这几个服务。
+ESRI_TILE_HOST = "https://server.arcgisonline.com/ArcGIS/rest/services"
+ESRI_SERVICES = {
+    "imagery": "World_Imagery",
+    "topo": "World_Topo_Map",
+    "ocean": "Ocean/World_Ocean_Base",
+    "reference": "Reference/World_Boundaries_and_Places",
+}
+
+
+async def esri_tile(request: web.Request) -> web.Response:
+    """转发 Esri 瓦片：GET /esri/<服务>/{z}/{y}/{x}，注意 Esri 的顺序是先 y 后 x。"""
+
+    service = ESRI_SERVICES.get(request.match_info["service"])
+    try:
+        z, y, x = (int(request.match_info[key]) for key in ("z", "y", "x"))
+    except ValueError:
+        raise web.HTTPBadRequest()
+    if service is None or not (0 <= z <= 23 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise web.HTTPNotFound()
+    session: aiohttp.ClientSession = request.app["esri_session"]
+    try:
+        async with session.get(f"{ESRI_TILE_HOST}/{service}/MapServer/tile/{z}/{y}/{x}") as upstream:
+            if upstream.status != 200:
+                raise web.HTTPNotFound()
+            body = await upstream.read()
+            content_type = upstream.headers.get("Content-Type", "image/jpeg")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        raise web.HTTPBadGateway()
+    return web.Response(body=body, content_type=content_type.split(";")[0],
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+async def open_esri_session(app: web.Application) -> None:
+    app["esri_session"] = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20),
+        connector=aiohttp.TCPConnector(limit=16),
+    )
+
+
+async def close_esri_session(app: web.Application) -> None:
+    await app["esri_session"].close()
+
+
 async def index(request: web.Request) -> web.StreamResponse:
     """返回前端地图页面。"""
 
@@ -803,6 +935,17 @@ async def browser_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+async def on_hifleet_update(app: web.Application, mmsi: int, entry: dict[str, Any]) -> None:
+    """HiFleet 查到一个 MMSI 后，立刻刷新地图上这条船的船型。"""
+
+    if mmsi not in app["vessels"]:
+        return
+    merged = merge_source_vessels(app, mmsi)
+    if merged is not None:
+        app["vessels"][mmsi] = merged
+        await broadcast(app, {"type": "position", "vessel": merged})
+
+
 async def on_startup(app: web.Application) -> None:
     # 在 HTTP 服务启动前先验证 Token 文件；Token 本身不会被记录或发送给浏览器。
     keys = load_api_keys()
@@ -820,13 +963,19 @@ async def on_startup(app: web.Application) -> None:
         app["ais_tasks"].append(asyncio.create_task(ais_source_loop(app, source, url, api_key)))
     if not app["ais_tasks"]:
         raise ValueError("No AIS source API key configured")
+    # 后台按 MMSI 查 HiFleet 船型；已在 hifleet/ship_info_cache.json 里的 MMSI 不会重复查。
+    app["hifleet_task"] = asyncio.create_task(
+        app["ship_info"].run(lambda mmsi, entry: on_hifleet_update(app, mmsi, entry))
+    )
     app_status(app, "starting")
 
 
 async def on_cleanup(app: web.Application) -> None:
     """服务退出时取消 AIS 后台任务，正常关闭长连接。"""
 
-    tasks: list[asyncio.Task[None]] = app.get("ais_tasks", [])
+    tasks: list[asyncio.Task[None]] = list(app.get("ais_tasks", []))
+    if app.get("hifleet_task") is not None:
+        tasks.append(app["hifleet_task"])  # 取消时会把 HiFleet 档案落盘
     for task in tasks:
         task.cancel()
     for task in tasks:
@@ -845,6 +994,9 @@ def create_app() -> web.Application:
     # 启动时从磁盘恢复上次学到的船型，避免重启后又变回大片“未知类型”。
     app["vessel_types"] = load_vessel_type_cache()
     app["vessel_types_saved_at"] = time.time()
+    # MMSI → IMO/呼号/目的港（来自 type 5 静态报文），以及按 MMSI 缓存的 HiFleet 档案。
+    app["vessel_ids"] = load_vessel_ids()
+    app["ship_info"] = ShipInfoStore()
     app["source_vessels"] = {"openwaters": {}, "aisstream": {}}
     app["source_static"] = {"openwaters": {}, "aisstream": {}}
     app["source_status"] = {}
@@ -853,6 +1005,12 @@ def create_app() -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/ws", browser_ws)
+    # HiFleet 底图瓦片代理：后端现签 auth_key 并缓存到 hifleet/tiles_cache。
+    hifleet_tiles.setup(app)
+    # Esri 瓦片转发，原因见 esri_tile()。
+    app.router.add_get("/esri/{service}/{z}/{y}/{x}", esri_tile)
+    app.on_startup.append(open_esri_session)
+    app.on_cleanup.append(close_esri_session)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app

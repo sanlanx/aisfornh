@@ -91,6 +91,21 @@ wss://stream.aisstream.io/v0/stream
 
 静态报文会按 MMSI 暂存船型，后续位置报文会合并这份信息；如果报文不是支持的位置或静态报文，或者位置报文缺少有效位置，后端会忽略它。
 
+Class A 的 `ShipStaticData`（type 5）还带 IMO、呼号和目的港。IMO 为 0（没有 IMO 的船）或校验位不对的会被丢弃。Class B 小船的 type 24 报文没有 IMO。
+
+### 船型来源：HiFleet（按 MMSI）
+
+每出现一条新船，后端会在后台按 MMSI 查 HiFleet 的船舶档案（[hifleet/hifleet_info.py](hifleet/hifleet_info.py)）。它直接调用网页 Search 背后的 `sameShipSearch.do` 接口，不启动浏览器。HiFleet 的船型（如 `Bulk_carrier`、`Fishing_vessel`、`Tug`）会归并到地图的船型类别。受限船舶或船型为 Unknown 时，再用搜索框下拉建议接口 `getShipSuggest.do` 补一个中文船型。船型优先级：HiFleet > AIS 船型编码 > 船名关键词推断。
+
+查询结果按 MMSI 写进 `hifleet/ship_info_cache.json`，已缓存的 MMSI 不会重复查，只有新出现的才排队，请求之间间隔 1.5 秒。查到的档案 90 天后重查一次（MMSI 偶尔会重新分配），查不到、受限或船型未知的 7 天后重查，网络错误 10 分钟后重试。岸台、航标等非船舶 MMSI（不是 9 位或首位不在 2–7）不查。HiFleet 档案里的 IMO、呼号会补到 AIS 没播这些字段的船上。
+
+单独查询或调试：
+
+```bash
+python hifleet/hifleet_info.py 477996280 412320512   # 接口查询，结果也会写入缓存
+python hifleet/hifleet_search.py 477996280 --headed  # 浏览器版：输入 MMSI、点击 Search
+```
+
 ### 4. 更新后端缓存
 
 解析成功后，后端先按“数据源 + MMSI”保存数据，再按 MMSI 合并：
@@ -190,16 +205,4 @@ GET /healthz
 
 ## 底图与缩放
 
-页面默认使用 **Esri Clarity 高分辨率卫星影像**（原生瓦片到 23 级），岛礁、礁盘的轮廓最清晰；地图允许缩放到 23 级。左下角图层按钮可以切换标准 ArcGIS 卫星影像、ArcGIS 地形、ArcGIS Ocean 海洋底图和 OpenStreetMap，并可叠加“海岸线/地名注记”参考层和 OpenSeaMap 航标层。各图层的版权和数据来源显示在地图右下角。
-
-## 岛礁分层圆环
-
-地图会围绕 `reefs.js` 中每个南海岛礁中心点绘制三层等距圆环，用不同颜色区分：
-
-- **12 海里（红）**：领海；
-- **24 海里（橙）**：毗连区；
-- **200 海里（蓝）**：专属经济区（EEZ）。
-
-默认显示 12 / 24 海里圈和岛礁名称；200 海里圈半径很大，默认关闭，可在左下角图层面板按需打开。这些圆是以岛礁中心为圆心的等距缓冲区，仅作可视化参考，不代表任何领海基线或法律边界。
-
-要增删岛礁，直接编辑 `reefs.js`（`name` / `lat` / `lon` / `group`）；要调整圈层距离或颜色，改 `index.html` 里的 `REEF_RING_SPECS` 即可。
+页面默认使用 **HiFleet 中文地图**（经本地 `/tiles` 代理），原生瓦片到 18 级；地图最大缩放 20 级。左下角图层按钮可切换 HiFleet 卫星、**Esri 标准卫星影像（World Imagery，南海礁区原生约到 18 级）**、**Google 卫星**（部分礁区层级更深、更清晰）、**Esri Clarity**（备用，礁区常无覆盖）、ArcGIS 地形、ArcGIS Ocean 海洋底图、OpenStreetMap，并可叠加“海岸线/地名注记”参考层与 OpenSeaMap 航标层（默认都不勾选）。`server.arcgisonline.com` 的 Esri 瓦片（卫星影像、地形、海洋底图、海岸线注记）由后端 `/esri/` 转发，因为浏览器走系统代理时 Akamai 会返回 403，图层只剩深蓝背景。若在 `index.html` 的 `TIANDITU_TK` 填入天地图 tk，还会出现天地图中文影像底图和中文注记叠加层。各图层的版权和数据来源显示在地图右下角。
