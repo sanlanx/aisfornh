@@ -1,3 +1,7 @@
 aiohttp>=3.9,<4
 PyYAML>=6.0,<7
 playwright==1.55.0
+numpy==2.4.4
+Pillow==12.2.0
+scipy==1.16.2
+scikit-image==0.25.2

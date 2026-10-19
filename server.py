@@ -905,6 +905,17 @@ async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(BASE_DIR / "index.html")
 
 
+async def coastline(request: web.Request) -> web.StreamResponse:
+    """返回 hifleet/coastline.py 生成的海岸线/岛礁群轮廓；还没生成时返回空集合。"""
+
+    path = BASE_DIR / "coastline.geojson"
+    if not path.exists():
+        return web.json_response({"type": "FeatureCollection", "features": []})
+    # 文件会被 coastline.py 重新生成，要求浏览器每次都校验，避免一直用旧缓存。
+    return web.FileResponse(path, headers={"Content-Type": "application/geo+json",
+                                           "Cache-Control": "no-cache"})
+
+
 async def healthz(request: web.Request) -> web.Response:
     """返回服务健康状态；这里不会返回 API Key。"""
 
@@ -1004,6 +1015,7 @@ def create_app() -> web.Application:
     app_status(app, "starting")
     app.router.add_get("/", index)
     app.router.add_get("/healthz", healthz)
+    app.router.add_get("/coastline.geojson", coastline)
     app.router.add_get("/ws", browser_ws)
     # HiFleet 底图瓦片代理：后端现签 auth_key 并缓存到 hifleet/tiles_cache。
     hifleet_tiles.setup(app)

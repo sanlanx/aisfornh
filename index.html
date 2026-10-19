@@ -164,6 +164,17 @@
       // 填了天地图 tk 时，追加天地图影像底图和中文注记叠加层。
       if (tiandituImg) baseLayers['天地图影像（中文/九段线·较糊）'] = tiandituImg;
       if (tiandituLabel) overlayLayers['天地图中文注记'] = tiandituLabel;
+      // 南海岛礁轮廓：由 hifleet/coastline.py 从 HiFleet 底图提取。
+      // kind=coast 是白色陆地的陆海分界，kind=reef 是红色虚线圈出的岛礁群（只取最外层闭合图形）。
+      // 用 SVG 渲染器单独绘制，避免和船舶 canvas 图层抢点击。
+      const coastline = L.geoJSON(null, {
+        renderer: L.svg(),
+        interactive: false,
+        style: { color: '#1e40ff', weight: 1.5, fill: false }
+      }).addTo(map);
+      fetch('/coastline.geojson', { cache: 'no-cache' }).then(r => r.json()).then(gj => coastline.addData(gj))
+        .catch(err => console.warn('岛礁轮廓加载失败', err));
+      overlayLayers['南海岛礁轮廓'] = coastline;
       L.control.layers(baseLayers, overlayLayers, { position: 'bottomleft', collapsed: true }).addTo(map);
 
       const markers = new Map();
