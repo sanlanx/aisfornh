@@ -1,0 +1,15 @@
+{
+  "weights": {"spatial": 0.35, "approach": 0.45, "behavior": 0.20},
+  "thresholds": {"attention": 25, "warning": 50, "urgent": 75},
+  "predictionMinutes": 360,
+  "warningEntryMinutes": 30,
+  "urgentEntryMinutes": 10,
+  "closeApproachNm": 1,
+  "closeApproachMinutes": 30,
+  "upgradeSeconds": 30,
+  "downgradeSeconds": 120,
+  "freshSeconds": 120,
+  "staleSeconds": 600,
+  "historyMinutes": 30,
+  "loiterMinutes": 10
+}

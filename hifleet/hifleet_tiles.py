@@ -35,6 +35,9 @@ LAYERS = {
     "sat-zh": ("/wmts/google-sat-zh/osm_grid", "jpg"),          # 卫星图（返回 JPEG）
     "sat-en": ("/wmts/google-sat-en/osm_grid", "jpg"),
 }
+# 中文地图去掉南海诸岛红色虚线的版本（虚线已由 coastline.py 改画成蓝色轮廓）。
+# 不是 HiFleet 的图层：由 street-zh 原图处理得到，见 tile_clean.py。
+CLEAN_LAYER = "street-zh-clean"
 MIN_ZOOM, MAX_ZOOM = 2, 18
 CACHE_DIR = Path(__file__).with_name("tiles_cache")
 VIEWER = Path(__file__).with_name("map.html")
@@ -95,12 +98,30 @@ class TileStore:
         f.write_bytes(data)
         return data
 
+    async def get_clean(self, z: int, x: int, y: int) -> bytes | None:
+        """中文地图去掉南海诸岛红色虚线后的版本，单独缓存；原图缓存保持不变。"""
+        f = self.cache_dir / CLEAN_LAYER / str(z) / str(x) / f"{y}.png"
+        if f.exists():
+            return f.read_bytes()
+        raw = await self.get("street-zh", z, x, y)
+        if raw is None:
+            return None
+        # 依赖 scipy/scikit-image，只有用到这个图层时才导入。server.py 按包导入，直接运行脚本时按模块导入。
+        try:
+            from .tile_clean import remove_dashes
+        except ImportError:
+            from tile_clean import remove_dashes
+        data = await asyncio.to_thread(remove_dashes, raw, z, x, y)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        return data
+
 
 # ---------- serve：本地瓦片代理 ----------
 
 async def handle_tile(request: web.Request) -> web.Response:
     layer = request.match_info["layer"]
-    if layer not in LAYERS:
+    if layer not in LAYERS and layer != CLEAN_LAYER:
         raise web.HTTPNotFound()
     try:
         z, x = int(request.match_info["z"]), int(request.match_info["x"])
@@ -109,10 +130,14 @@ async def handle_tile(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest()
     if not (MIN_ZOOM <= z <= MAX_ZOOM and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
         raise web.HTTPNotFound()
-    data = await request.app["store"].get(layer, z, x, y)
+    store = request.app["store"]
+    if layer == CLEAN_LAYER:
+        data = await store.get_clean(z, x, y)
+    else:
+        data = await store.get(layer, z, x, y)
     if data is None:
         raise web.HTTPNotFound()
-    ctype = "image/jpeg" if LAYERS[layer][1] == "jpg" else "image/png"
+    ctype = "image/jpeg" if LAYERS.get(layer, ("", "png"))[1] == "jpg" else "image/png"
     return web.Response(body=data, content_type=ctype,
                         headers={"Cache-Control": "public, max-age=86400",
                                  "Access-Control-Allow-Origin": "*"})

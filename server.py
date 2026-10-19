@@ -22,6 +22,7 @@ import yaml
 
 from hifleet import hifleet_tiles
 from hifleet.hifleet_info import ShipInfoStore, valid_imo
+from hifleet.security import SecurityModel
 
 
 # 项目根目录。网页文件和默认的 apikey.yaml 都放在这里。
@@ -570,6 +571,7 @@ def merge_source_vessels(app: web.Application, mmsi: int) -> dict[str, Any] | No
             merged["sogValidationDetail"] = (
                 f"数据源差值 {speed_delta:.1f} kn（允许误差 {tolerance:.1f} kn）"
             )
+    merged["security"] = app["security_model"].evaluate(merged)
     return merged
 
 
@@ -668,6 +670,7 @@ def prune_source_vessels(app: web.Application, now: float) -> None:
     for mmsi in list(app["vessels"]):
         if not any(mmsi in records for records in app["source_vessels"].values()):
             del app["vessels"][mmsi]
+            app["security_model"].forget(mmsi)
     # 全局船型缓存单独按更长的 TTL 过期，船舶位置清掉后船型仍短期保留。
     type_cutoff = now - VESSEL_TYPE_TTL
     for mmsi in [
@@ -905,15 +908,18 @@ async def index(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(BASE_DIR / "index.html")
 
 
-async def coastline(request: web.Request) -> web.StreamResponse:
-    """返回 hifleet/coastline.py 生成的海岸线/岛礁群轮廓；还没生成时返回空集合。"""
+def geojson_file(name: str):
+    """返回项目根目录下生成好的 GeoJSON 文件；还没生成时返回空集合。"""
 
-    path = BASE_DIR / "coastline.geojson"
-    if not path.exists():
-        return web.json_response({"type": "FeatureCollection", "features": []})
-    # 文件会被 coastline.py 重新生成，要求浏览器每次都校验，避免一直用旧缓存。
-    return web.FileResponse(path, headers={"Content-Type": "application/geo+json",
-                                           "Cache-Control": "no-cache"})
+    async def handler(request: web.Request) -> web.StreamResponse:
+        path = BASE_DIR / name
+        if not path.exists():
+            return web.json_response({"type": "FeatureCollection", "features": []})
+        # 文件会被脚本重新生成，要求浏览器每次都校验，避免一直用旧缓存。
+        return web.FileResponse(path, headers={"Content-Type": "application/geo+json",
+                                               "Cache-Control": "no-cache"})
+
+    return handler
 
 
 async def healthz(request: web.Request) -> web.Response:
@@ -924,8 +930,29 @@ async def healthz(request: web.Request) -> web.Response:
             "status": request.app["status"],
             "vessels": len(request.app["vessels"]),
             "bbox": SOUTH_CHINA_SEA_BBOX,
+            "securityModel": request.app["security_model"].metadata(),
         }
     )
+
+
+async def security_model_info(request: web.Request) -> web.Response:
+    return web.json_response(request.app["security_model"].metadata())
+
+
+async def security_refresh_loop(app: web.Application) -> None:
+    """即使所有上游断线，也更新数据时效、告警状态并清理过期船位。"""
+    while True:
+        await asyncio.sleep(30)
+        now = time.time()
+        previous = set(app["vessels"])
+        prune_source_vessels(app, now)
+        removed = list(previous - set(app["vessels"]))
+        updates = []
+        for vessel in app["vessels"].values():
+            vessel["security"] = app["security_model"].evaluate(vessel, now)
+            updates.append({"mmsi": vessel["mmsi"], "security": vessel["security"]})
+        if updates or removed:
+            await broadcast(app, {"type": "security", "updates": updates, "removed": removed})
 
 
 async def browser_ws(request: web.Request) -> web.WebSocketResponse:
@@ -978,6 +1005,7 @@ async def on_startup(app: web.Application) -> None:
     app["hifleet_task"] = asyncio.create_task(
         app["ship_info"].run(lambda mmsi, entry: on_hifleet_update(app, mmsi, entry))
     )
+    app["security_task"] = asyncio.create_task(security_refresh_loop(app))
     app_status(app, "starting")
 
 
@@ -987,6 +1015,8 @@ async def on_cleanup(app: web.Application) -> None:
     tasks: list[asyncio.Task[None]] = list(app.get("ais_tasks", []))
     if app.get("hifleet_task") is not None:
         tasks.append(app["hifleet_task"])  # 取消时会把 HiFleet 档案落盘
+    if app.get("security_task") is not None:
+        tasks.append(app["security_task"])
     for task in tasks:
         task.cancel()
     for task in tasks:
@@ -1002,6 +1032,7 @@ def create_app() -> web.Application:
     app = web.Application()
     app["clients"] = set()
     app["vessels"] = {}
+    app["security_model"] = SecurityModel(BASE_DIR)
     # 启动时从磁盘恢复上次学到的船型，避免重启后又变回大片“未知类型”。
     app["vessel_types"] = load_vessel_type_cache()
     app["vessel_types_saved_at"] = time.time()
@@ -1015,7 +1046,10 @@ def create_app() -> web.Application:
     app_status(app, "starting")
     app.router.add_get("/", index)
     app.router.add_get("/healthz", healthz)
-    app.router.add_get("/coastline.geojson", coastline)
+    app.router.add_get("/api/security/model", security_model_info)
+    # 岛礁轮廓（hifleet/coastline.py 生成）和 12/24/200 海里分层（hifleet/zones.py 生成）。
+    app.router.add_get("/coastline.geojson", geojson_file("coastline.geojson"))
+    app.router.add_get("/zones.geojson", geojson_file("zones.geojson"))
     app.router.add_get("/ws", browser_ws)
     # HiFleet 底图瓦片代理：后端现签 auth_key 并缓存到 hifleet/tiles_cache。
     hifleet_tiles.setup(app)
