@@ -21,6 +21,7 @@ from aiohttp import web
 import yaml
 
 from hifleet import hifleet_tiles
+from hifleet.flags import flag_info
 from hifleet.hifleet_info import ShipInfoStore, valid_imo
 from hifleet.security import SecurityModel
 
@@ -443,6 +444,8 @@ def apply_hifleet_info(app: web.Application, vessel: dict[str, Any]) -> None:
     if info is None or info.get("status") != "ok":
         return
     vessel["hifleetType"] = info.get("hifleetSubtype") or info.get("hifleetType")
+    if info.get("hifleetFlag") and vessel.get("flag"):
+        vessel["flag"]["hifleetName"] = info["hifleetFlag"]
     # AIS 没播 IMO / 呼号时（如 Class B 小船），用 HiFleet 档案补上。
     for key in ("imo", "callSign"):
         if vessel.get(key) is None and info.get(key) is not None:
@@ -538,6 +541,8 @@ def merge_source_vessels(app: web.Application, mmsi: int) -> dict[str, Any] | No
     # IMO 等身份字段来自静态报文；HiFleet 档案里有这个 MMSI 时以它的船型为准。
     ids = app["vessel_ids"].get(mmsi, {})
     merged.update({key: ids[key] for key in VESSEL_ID_FIELDS if key in ids})
+    # 船旗按 MMSI 的 MID 推断；HiFleet 档案登记了船旗名时一并附上。
+    merged["flag"] = flag_info(mmsi)
     apply_hifleet_info(app, merged)
 
     speed_by_source = {

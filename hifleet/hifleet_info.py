@@ -1,4 +1,4 @@
-"""按 MMSI 从 HiFleet 查询船舶档案（船型、船名、IMO、呼号、尺寸），结果按 MMSI 落盘缓存。
+"""按 MMSI 从 HiFleet 查询船舶档案（船型、船名、IMO、呼号、尺寸、船旗），结果按 MMSI 落盘缓存。
 
 同一个 MMSI 查一次就记下来：
     hifleet/ship_info_cache.json  {"ships": {"477996280": {...}, ...}}
@@ -24,6 +24,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 import aiohttp
+
+try:
+    from hifleet.flags import flag_info  # 作为 hifleet 包导入（server.py）
+except ImportError:
+    from flags import flag_info  # python hifleet/hifleet_info.py
 
 logger = logging.getLogger("hifleet-info")
 
@@ -112,6 +117,14 @@ def hifleet_category(*names: Any) -> str | None:
     return None
 
 
+def _first_text(item: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip() not in ("", "-"):
+            return value.strip()
+    return None
+
+
 def _pick(items: list[dict[str, Any]], mmsi: int) -> dict[str, Any] | None:
     for item in items:
         if str(item.get("mmsi")) == str(mmsi):
@@ -130,7 +143,8 @@ async def fetch_ship(session: aiohttp.ClientSession, mmsi: int) -> dict[str, Any
 
     payload = await _post_json(session, SEARCH_URL, {"keyword": str(mmsi)})
     now = time.time()
-    entry: dict[str, Any] = {"mmsi": mmsi, "fetchedAt": now}
+    # 船旗按 MMSI 前三位 MID 推断，不依赖 HiFleet 是否返回档案。
+    entry: dict[str, Any] = {"mmsi": mmsi, "fetchedAt": now, "flag": flag_info(mmsi)}
     if str(payload.get("status")) != "1":
         # 例如受法规限制不展示的船舶，msg 里是原因。
         entry.update(status="restricted", msg=payload.get("msg", ""))
@@ -152,6 +166,9 @@ async def fetch_ship(session: aiohttp.ClientSession, mmsi: int) -> dict[str, Any
                 dwt=item.get("dwt"),
                 length=item.get("length"),
                 width=item.get("width"),
+                # HiFleet 档案里登记的船旗名（字段名随接口版本可能不同），和 MID 推断互为参照。
+                hifleetFlag=_first_text(item, "flag", "flagname", "flagName", "dn", "country",
+                                        "countryname", "countryName", "nationality"),
             )
     if entry.get("vesselType"):
         return entry
@@ -198,6 +215,10 @@ class ShipInfoStore:
         for key, entry in (raw.get("ships") or {}).items():
             mmsi = ship_mmsi(key)
             if mmsi is not None and isinstance(entry, dict):
+                # 旧版缓存没有船旗，按 MID 补上，下次落盘时写回。
+                if "flag" not in entry:
+                    entry["flag"] = flag_info(mmsi)
+                    self.dirty = True
                 self.ships[mmsi] = entry
         logger.info("Loaded %d HiFleet ship records from %s", len(self.ships), self.path)
 

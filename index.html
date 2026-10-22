@@ -31,7 +31,8 @@
       /* 船舶标记使用 CSS 三角形，后面的 JavaScript 会按航向旋转它。 */
       .vessel-arrow-icon { background: transparent; border: 0; }
       .vessel-arrow-shape { display: block; width: 0; height: 0; margin: 1px auto 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-bottom: 19px solid var(--arrow-color); filter: drop-shadow(0 1px 2px rgba(0,0,0,.9)); transform-origin: 50% 60%; }
-      /* 船舶外圈：按所在海里分层显示预警颜色（红 12 / 橙 24 / 绿 200 / 白 200 海里外）。 */
+      /* 船舶外圈：默认按船旗类型着色，也可切换为安防等级或距离分区。 */
+      .vessel-warn.selected { width: 30px; height: 30px; border-width: 3px; box-shadow: 0 0 0 2px rgba(255,255,255,.85), 0 0 8px rgba(0,0,0,.8); }
       .vessel-warn { position: absolute; left: 50%; top: 50%; width: 24px; height: 24px; transform: translate(-50%, -50%); border: 2px solid var(--warn-color); border-radius: 50%; box-shadow: 0 0 4px rgba(0,0,0,.7); pointer-events: none; }
       /* 右上角一列：预警统计在上，船只类型筛选在下。 */
       .side { position: absolute; z-index: 1000; top: 14px; right: 14px; width: 230px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100vh - 28px); }
@@ -65,6 +66,16 @@
       .filter-option input { accent-color: #54c7df; }
       .type-swatch { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; box-shadow: 0 0 5px currentColor; }
       .filter-count { margin-left: auto; color: #7895a8; font-variant-numeric: tabular-nums; }
+      /* 船旗类型下面列出该类里船最多的几个国家。 */
+      .flag-countries { margin: -2px 0 5px 25px; color: #7895a8; font-size: 11px; line-height: 1.5; }
+      .flag-countries:empty { display: none; }
+      /* 点击船舶后，详情显示在地图左侧的面板里（替代 Leaflet 气泡）。 */
+      .vessel-detail { position: absolute; z-index: 1001; top: 60px; left: 56px; width: 360px; max-height: calc(100vh - 150px); display: flex; flex-direction: column; }
+      .vessel-detail[hidden] { display: none; }
+      .vessel-detail-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+      .vessel-detail-header h2 { margin: 0; font-size: 15px; color: #e6f2ff; overflow-wrap: anywhere; }
+      .vessel-detail-body { overflow: auto; min-height: 0; }
+      .flag-badge { display: inline-block; border: 1px solid var(--flag-color); color: var(--flag-color); border-radius: 5px; padding: 0 5px; margin-left: 4px; font-size: 11px; }
       .legend { position: absolute; z-index: 1000; left: 14px; bottom: 118px; padding: 9px 12px; border-radius: 8px; background: rgba(5, 17, 29, .86); color: #a8c0d0; font-size: 11px; }
       .legend strong { color: #e6f2ff; }
       .security-panel { border-top: 2px solid #54c7df; }
@@ -83,7 +94,9 @@
       .side { overflow-y: auto; scrollbar-width: thin; }
       .side > .panel { flex-shrink: 0; }
       .side > .filters { flex-shrink: 1; min-height: 130px; }
-      @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } .side { top: auto; right: 10px; bottom: 52px; width: min(230px, calc(100vw - 20px)); max-height: 55vh; } .warn-list { top: 60px; right: 10px; left: 10px; width: auto; max-height: 40vh; } .legend { left: 10px; bottom: 118px; max-width: calc(100vw - 20px); } }
+      /* 船旗只有 6 类，完整显示；空间不够时压缩船只类型列表。 */
+      .side > .flag-panel { flex-shrink: 0; overflow: visible; }
+      @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } .side { top: auto; right: 10px; bottom: 52px; width: min(230px, calc(100vw - 20px)); max-height: 55vh; } .warn-list { top: 60px; right: 10px; left: 10px; width: auto; max-height: 40vh; } .vessel-detail { top: 60px; left: 10px; right: 10px; width: auto; max-height: 45vh; } .legend { left: 10px; bottom: 118px; max-width: calc(100vw - 20px); } }
     </style>
   </head>
   <body>
@@ -98,9 +111,9 @@
       <section class="panel security-panel" aria-labelledby="security-title">
         <div class="filters-header"><span id="security-title" class="filters-title">岛礁安防预警</span><span class="subtitle">模型 v1.0</span></div>
         <div id="security-summary"></div>
-        <div class="security-note">按当前船型筛选统计 · 点击等级查看船舶</div>
+        <div class="security-note">按当前船型、船旗筛选统计 · 点击等级查看船舶</div>
         <label class="security-note" for="ring-mode">船舶外圈颜色</label>
-        <select id="ring-mode" class="security-select"><option value="security">安防等级</option><option value="distance">距离分区</option></select>
+        <select id="ring-mode" class="security-select"><option value="flag">船旗类型</option><option value="security">安防等级</option><option value="distance">距离分区</option></select>
         <details style="margin-top:8px"><summary>评分规则与数据状态</summary><div id="security-model-info" class="security-note">正在加载模型…</div></details>
       </section>
       <!-- 预警统计：按船所在的海里分层计数，点击某一行展开该级船只列表。 -->
@@ -112,7 +125,19 @@
         <div class="filters-header"><span class="filters-title">船只类型</span><span class="filter-actions"><button id="select-all" type="button">全选</button><button id="select-none" type="button">清空</button></span></div>
         <div id="type-filters"></div>
       </aside>
+      <aside class="panel filters flag-panel" aria-label="船旗筛选">
+        <div class="filters-header"><span class="filters-title">船旗</span><span class="filter-actions"><button id="flag-select-all" type="button">全选</button><button id="flag-select-none" type="button">清空</button></span></div>
+        <div id="flag-filters"></div>
+        <div class="security-note">按 MMSI 前三位（MID）推断，仅供参考</div>
+      </aside>
     </div>
+    <section id="vessel-detail" class="panel vessel-detail" hidden aria-labelledby="vessel-detail-title">
+      <div class="vessel-detail-header">
+        <h2 id="vessel-detail-title"></h2>
+        <button id="vessel-detail-close" class="warn-close" type="button" aria-label="关闭船舶详情">×</button>
+      </div>
+      <div id="vessel-detail-body" class="vessel-detail-body"></div>
+    </section>
     <section id="warn-list" class="panel warn-list" hidden aria-labelledby="warn-list-title">
       <div class="warn-list-header">
         <span id="warn-list-swatch" class="warn-swatch"></span>
@@ -260,7 +285,20 @@
       const ALL_LEVELS = [...WARN_LEVELS, ...SECURITY_LEVELS];
       const ALL_BY_KEY = Object.fromEntries(ALL_LEVELS.map(level => [level.key, level]));
       function securityLevel(v) { return ALL_BY_KEY[`security:${v.security?.level}`] || ALL_BY_KEY['security:unknown']; }
-      let ringMode = 'security';
+      // 船旗类型：key 与后端 hifleet/flags.py 的 category 一致。
+      const FLAG_CATEGORIES = [
+        { key: 'china', label: '中国', color: '#ff4d4f' },
+        { key: 'china_sar', label: '中国港澳台', color: '#ff9f43' },
+        { key: 'littoral', label: '南海周边国家', color: '#ffd43b' },
+        { key: 'convenience', label: '方便旗', color: '#4dabf7' },
+        { key: 'other', label: '其他国家', color: '#b197fc' },
+        { key: 'unknown', label: '未知船旗', color: '#ffffff' }
+      ];
+      const FLAG_BY_KEY = Object.fromEntries(FLAG_CATEGORIES.map(c => [c.key, c]));
+      const selectedFlags = new Set(FLAG_CATEGORIES.map(c => c.key));
+      function flagCategory(v) { return FLAG_BY_KEY[v?.flag?.category] || FLAG_BY_KEY.unknown; }
+      function flagName(v) { return v?.flag?.name && v.flag.name !== '未知' ? v.flag.name : '未知'; }
+      let ringMode = 'flag';
       let staleAfterSeconds = 600;
       map.createPane('zonesPane').style.zIndex = 350;  // 瓦片 200 < 分层 350 < 轮廓 400 < 船舶 600
       const zonesLayer = L.geoJSON(null, {
@@ -340,7 +378,7 @@
 
       // ---------- 岛礁距离预警 ----------
       // 每艘船的预警级别（'12' / '24' / '200' / 'none'），船位更新时重新判断。
-      // 统计和列表只算地图上显示的船（受船只类型筛选影响），这样列表里点到的船在地图上一定能找到。
+      // 统计和列表只算地图上显示的船（受船只类型、船旗筛选影响），这样列表里点到的船在地图上一定能找到。
       const warnLevels = new Map();
       const warnSummaryEl = document.getElementById('warn-summary');
       const warnListEl = document.getElementById('warn-list');
@@ -440,7 +478,7 @@
         if (!v || !marker) return;
         if (openWarnLevel) toggleWarnList(openWarnLevel);
         map.flyTo([v.latitude, v.longitude], Math.max(map.getZoom(), 12), { duration: 0.8 });
-        map.once('moveend', () => marker.openPopup());
+        showDetail(key);
       }
       // 分层数据加载完成后，把已有船只全部重新判断一次。
       function refreshWarnings() {
@@ -452,7 +490,9 @@
       }
       document.getElementById('warn-close').addEventListener('click', () => toggleWarnList(openWarnLevel));
       document.addEventListener('keydown', event => {
-        if (event.key === 'Escape' && openWarnLevel) toggleWarnList(openWarnLevel);
+        if (event.key !== 'Escape') return;
+        if (openWarnLevel) toggleWarnList(openWarnLevel);
+        else if (selectedKey) closeDetail();
       });
       renderWarnSummary();
       document.getElementById('ring-mode').addEventListener('change', event => {
@@ -514,9 +554,62 @@
         updateTypeCounts();
       }
       function updateTypeCounts() {
+        updateFlagCounts();
         const counts = new Map(TYPE_ORDER.map(type => [type, 0]));
         vessels.forEach(v => counts.set(vesselType(v), (counts.get(vesselType(v)) || 0) + 1));
         typeCountEls.forEach((element, type) => { element.textContent = counts.get(type) || 0; });
+      }
+      // 船旗筛选：每类显示船数，并列出该类里船最多的几个国家。
+      const flagFiltersEl = document.getElementById('flag-filters');
+      const flagCountEls = new Map();
+      function renderFlagFilters() {
+        flagFiltersEl.replaceChildren();
+        flagCountEls.clear();
+        FLAG_CATEGORIES.forEach(category => {
+          const label = document.createElement('label');
+          label.className = 'filter-option';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = selectedFlags.has(category.key);
+          checkbox.addEventListener('change', () => {
+            if (checkbox.checked) selectedFlags.add(category.key);
+            else selectedFlags.delete(category.key);
+            applyFilters();
+          });
+          const swatch = document.createElement('span');
+          swatch.className = 'type-swatch';
+          swatch.style.backgroundColor = category.color;
+          swatch.style.color = category.color;
+          const name = document.createElement('span');
+          name.textContent = category.label;
+          const count = document.createElement('span');
+          count.className = 'filter-count';
+          count.textContent = '0';
+          label.append(checkbox, swatch, name, count);
+          const countries = document.createElement('div');
+          countries.className = 'flag-countries';
+          flagFiltersEl.append(label, countries);
+          flagCountEls.set(category.key, { count, countries });
+        });
+        updateFlagCounts();
+      }
+      function updateFlagCounts() {
+        const totals = new Map(FLAG_CATEGORIES.map(c => [c.key, 0]));
+        const byCountry = new Map(FLAG_CATEGORIES.map(c => [c.key, new Map()]));
+        vessels.forEach(v => {
+          const key = flagCategory(v).key, country = flagName(v);
+          totals.set(key, totals.get(key) + 1);
+          const names = byCountry.get(key);
+          names.set(country, (names.get(country) || 0) + 1);
+        });
+        flagCountEls.forEach(({ count, countries }, key) => {
+          count.textContent = totals.get(key);
+          const names = byCountry.get(key);
+          // 中国、未知只有一个名字，不重复列出。
+          countries.textContent = key === 'china' || key === 'unknown' ? '' : [...names]
+            .sort((a, b) => b[1] - a[1]).slice(0, 4).map(([n, c]) => `${n} ${c}`).join(' · ')
+            + (names.size > 4 ? ` 等 ${names.size} 个` : '');
+        });
       }
       function updateVisibleCount() {
         countEl.textContent = `${markers.size} 艘`;
@@ -539,14 +632,17 @@
         return Number.isFinite(heading) && heading >= 0 && heading < 360 ? heading : 0;
       }
 
-      // 生成一个向北的 CSS 三角形，再通过 transform 旋转到实际航向；外面套一个预警颜色的圆圈。
+      // 生成一个向北的 CSS 三角形，再通过 transform 旋转到实际航向；外面套一个按外圈模式着色的圆圈。
       function arrowIcon(v) {
         const angle = direction(v);
         const color = typeColor(vesselType(v));
-        const warn = ringMode === 'security' ? securityLevel(v).color : WARN_BY_KEY[warnLevels.get(String(v.mmsi)) || 'none'].color;
+        const warn = ringMode === 'flag' ? flagCategory(v).color
+          : ringMode === 'security' ? securityLevel(v).color
+          : WARN_BY_KEY[warnLevels.get(String(v.mmsi)) || 'none'].color;
+        const selected = String(v.mmsi) === selectedKey ? ' selected' : '';
         return L.divIcon({
           className: 'vessel-arrow-icon',
-          html: `<span class="vessel-warn" style="--warn-color:${warn}"></span>`
+          html: `<span class="vessel-warn${selected}" style="--warn-color:${warn}"></span>`
             + `<span class="vessel-arrow-shape" style="--arrow-color:${color}; transform: rotate(${angle}deg)"></span>`,
           iconSize: [20, 22],
           iconAnchor: [10, 11],
@@ -554,10 +650,14 @@
         });
       }
 
-      // 生成点击船舶后显示的信息窗口。
-      function popup(v) {
-        return `<div class="popup"><h3>${escapeHtml(v.name || 'Unknown vessel')}</h3><table>`
+      // 生成左侧船舶详情面板的内容。
+      function detailHtml(v) {
+        const flag = flagCategory(v);
+        const registered = v.flag?.hifleetName ? `（HiFleet 登记：${escapeHtml(v.flag.hifleetName)}）` : '';
+        return `<div class="popup"><table>`
           + `<tr><td>MMSI</td><td>${format(v.mmsi)}</td></tr>`
+          + `<tr><td>船旗</td><td>${escapeHtml(flagName(v))}${v.flag?.mid ? ` (MID ${v.flag.mid})` : ''}`
+          + `<span class="flag-badge" style="--flag-color:${flag.color}">${flag.label}</span>${registered}</td></tr>`
           + `<tr><td>IMO</td><td>${format(v.imo)}</td></tr>`
           + `<tr><td>呼号</td><td>${escapeHtml(format(v.callSign))}</td></tr>`
           + `<tr><td>船只类型</td><td>${escapeHtml(vesselType(v))}${typeDetail(v)}</td></tr>`
@@ -610,7 +710,7 @@
       }
 
       function syncMarker(key, v) {
-        const visible = selectedTypes.has(vesselType(v));
+        const visible = selectedTypes.has(vesselType(v)) && selectedFlags.has(flagCategory(v).key);
         const existing = markers.get(key);
         if (!visible) {
           if (existing) { map.removeLayer(existing); markers.delete(key); }
@@ -619,15 +719,47 @@
         let marker = existing;
         if (!marker) {
           marker = L.marker([v.latitude, v.longitude], { icon: arrowIcon(v), keyboard: false, title: v.name || `MMSI ${v.mmsi}` });
+          marker.on('click', () => showDetail(key));
           marker.addTo(map);
           markers.set(key, marker);
         } else {
           marker.setLatLng([v.latitude, v.longitude]);
           marker.setIcon(arrowIcon(v));
         }
-        if (marker.getPopup()) marker.setPopupContent(popup(v));
-        else marker.bindPopup(popup(v), { maxWidth: 350, maxHeight: 540 });
+        if (key === selectedKey) renderDetail();
       }
+
+      // ---------- 左侧船舶详情 ----------
+      const detailEl = document.getElementById('vessel-detail');
+      const detailTitle = document.getElementById('vessel-detail-title');
+      const detailBody = document.getElementById('vessel-detail-body');
+      let selectedKey = null;
+      function renderDetail() {
+        const v = vessels.get(selectedKey);
+        if (!v) return;
+        detailTitle.textContent = v.name || 'Unknown vessel';
+        detailBody.innerHTML = detailHtml(v);
+      }
+      function setSelected(key) {
+        const previous = selectedKey;
+        selectedKey = key;
+        // 重绘新旧两艘船的图标，切换外圈高亮。
+        [previous, key].forEach(k => {
+          const v = k && vessels.get(k), marker = k && markers.get(k);
+          if (v && marker) marker.setIcon(arrowIcon(v));
+        });
+      }
+      function showDetail(key) {
+        if (!vessels.has(key)) return;
+        setSelected(key);
+        detailEl.hidden = false;
+        renderDetail();
+      }
+      function closeDetail() {
+        setSelected(null);
+        detailEl.hidden = true;
+      }
+      document.getElementById('vessel-detail-close').addEventListener('click', closeDetail);
 
       // 收到一条船位时：保存最新数据，并按当前筛选条件更新地图标记。
       function updateVessel(v) {
@@ -689,11 +821,23 @@
         applyFilters();
       });
       renderTypeFilters();
+      document.getElementById('flag-select-all').addEventListener('click', () => {
+        FLAG_CATEGORIES.forEach(c => selectedFlags.add(c.key));
+        renderFlagFilters();
+        applyFilters();
+      });
+      document.getElementById('flag-select-none').addEventListener('click', () => {
+        selectedFlags.clear();
+        renderFlagFilters();
+        applyFilters();
+      });
+      renderFlagFilters();
 
       function removeVessel(key) {
         const marker = markers.get(key);
         if (marker) map.removeLayer(marker);
         markers.delete(key); vessels.delete(key); lastSeen.delete(key); warnLevels.delete(key);
+        if (key === selectedKey) closeDetail();
       }
 
       // 与后端一致：超过 10 分钟未更新移除；断线后也继续检查。
