@@ -1,3 +1,7 @@
+<!-- sudo systemctl stop mysql      # 停止
+sudo systemctl start mysql     # 再启动
+sudo systemctl disable mysql   # 取消开机自启（需要时再手动 start） -->
+
 # 南海 AIS 实时地图
 
 这个小应用由 Python 后端同时连接 Open Waters AIS 和 AISStream，再通过本地 WebSocket 把合并后的船位推送给浏览器。Token 只在后端读取，浏览器不会看到它。两个数据源按 MMSI 合并，互相补充船型和静态信息，并对航速进行范围检查和交叉校验。
