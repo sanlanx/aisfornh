@@ -23,6 +23,45 @@ AISStream: your_aisstream_token
 
 也可以用 `OPENWATERS_API_KEY` 和 `AISSTREAM_API_KEY` 环境变量覆盖配置。`OPENWATERS_APIKEY_FILE` 可指定配置文件（旧的 `AISSTREAM_APIKEY_FILE` 仍兼容）。`/healthz` 可查看连接状态和已缓存船数，不会返回 Token。
 
+## 代码文件结构
+
+```text
+aisfornh/
+├── server.py                 后端主程序：连接 AIS 数据源、合并校验、推送 /ws、瓦片和 Esri 转发
+├── storage.py                MySQL 写库：船舶档案和轨迹点缓冲后批量写入
+├── index.html                前端页面：Leaflet 地图、筛选面板、预警统计、船舶详情
+├── schema.sql                MySQL 建库建表语句
+├── security_model.json       安防预警模型参数（权重、阈值、预测窗口等）
+├── coastline.geojson         南海诸岛岛礁轮廓（hifleet/coastline.py 生成）
+├── zones.geojson             所有岛礁融合后的 12 / 24 / 200 海里分层（hifleet/zones.py 生成）
+├── island_zones.geojson      每个岛礁单独的 12 / 24 海里范围（hifleet/zones.py 生成）
+├── requirements.txt          Python 依赖
+├── todo.txt                  待办和需求记录
+├── hifleet/
+│   ├── hifleet_info.py       按 MMSI 调 HiFleet 接口查船舶档案（船型、IMO、呼号、尺寸），落盘缓存
+│   ├── hifleet_search.py     浏览器版 HiFleet 查询（Playwright），用于调试接口
+│   ├── hifleet_tiles.py      HiFleet 底图瓦片：现签 auth_key 的本地代理、磁盘缓存、离线批量下载
+│   ├── map.html              hifleet_tiles.py serve 单独运行时的瓦片预览页
+│   ├── tile_clean.py         擦掉瓦片里南海诸岛的红色岛礁虚线，生成 street-zh-clean 图层
+│   ├── coastline.py          从 HiFleet 瓦片勾勒岛礁轮廓，输出 coastline.geojson
+│   ├── regions.py            南海四个群岛的范围框，coastline.py 和 tile_clean.py 共用
+│   ├── zones.py              由岛礁轮廓外扩生成 zones.geojson 和 island_zones.geojson
+│   ├── security.py           岛礁安防预警模型：空间、接近预测、行为评分和告警状态
+│   └── flags.py              按 MMSI 前三位 MID 推断船旗国和船旗类型
+└── tests/
+    └── test_security.py      安防模型单元测试（合成岛礁）
+```
+
+本地生成、不纳入版本控制的文件：
+
+- `apikey.yaml`：Open Waters / AISStream 的 Token；
+- `mysql.yaml`：MySQL 连接参数（含密码）；
+- `vessel_types_cache.json`：船型缓存，重启后恢复用；
+- `hifleet/ship_info_cache.json`：HiFleet 船舶档案缓存，删掉会重新查询；
+- `hifleet/tiles_cache/`：瓦片缓存，`street-zh` 中文底图、`street-zh-clean` 去掉红色虚线后的中文底图、`sat-zh` 卫星图。
+
+数据文件的生成顺序：`hifleet_tiles.py download` 下载瓦片 → `coastline.py` 生成 `coastline.geojson` → `zones.py` 生成两个分层文件。`server.py` 运行时只读取这三个 GeoJSON，不需要重新生成。
+
 ## 写入 MySQL
 
 船舶档案和轨迹点可以写进 MySQL，表结构见 [schema.sql](schema.sql)（`mysql -u root -p < schema.sql` 建表）。在项目目录放一个 `mysql.yaml`（已加入 `.gitignore`）：
@@ -174,12 +213,12 @@ ws://127.0.0.1:8000/ws
 
 - 第一次看到某艘船时，创建地图标记；
 - 已存在的船只只更新位置和箭头方向；
-- 根据 AIS 船型改变标记颜色；
+- 根据船型改变箭头颜色，外圈按船旗类型、安防等级或距离分区着色；
 - 点击标记时显示船舶详情。
 
-页面右上角的“船只类型船型只来自 HiFleet 按 MMSI 查到的档案（见上文“船型来源：HiFleet”），AIS 静态报文里的船型编码只保留原值显示在详情里，不参与分类；HiFleet 查不到船型的船归入“未知类型”。类型来源；两种方式都无法判断时才归入“未知类型”。
+页面右上角的“船只类型”面板按船型筛选。船型只来自 HiFleet 按 MMSI 查到的档案（见上文“船型来源：HiFleet”），AIS 静态报文里的船型编码只保留原值显示在详情里，不参与分类；HiFleet 查不到船型的船归入“未知类型”。
 
-需要注意：AIS 位置报文（type 1/2/3）本身不含船型，船型只来自静态报文，而静态报文很稀疏（Class A 约每 6 分钟才播一次）。因此服务刚启动时大部分船是“未知类型”，要随着静态报文陆续到达才逐步填充。为避免每次重启都从头再等，后端把已判明的船型按 MMSI 缓存到磁盘（`vessel_types_cache.json`，默认 2 小时 TTL），重启后立即恢复；可用环境变量 `VESSEL_TYPE_CACHE_FILE` 指定其他位置。
+服务刚启动时，新出现的船要排队等 HiFleet 查询（每次间隔 1.5 秒），这段时间显示为“未知类型”。已查过的 MMSI 直接读 `hifleet/ship_info_cache.json`，不用再等。另外后端把已判明的船型和 IMO、呼号按 MMSI 写进 `vessel_types_cache.json`（每 2 分钟写一次，2 小时 TTL），重启后立即恢复；可用环境变量 `VESSEL_TYPE_CACHE_FILE` 指定其他位置。
 
 前端每 30 秒检查一次，如果船舶超过 10 分钟没有更新，就从地图上移除。
 
@@ -217,7 +256,7 @@ GET /healthz
 
 船旗按 MMSI 前三位 MID（ITU 分配的海上识别码）推断，见 [hifleet/flags.py](hifleet/flags.py)，例如 412/413/414 为中国、574 为越南、477 为中国香港。后端在合并船位时写入 `flag` 字段（MID、国家代码、中文名、船旗类型），HiFleet 档案缓存也会记录同样的字段，旧缓存加载时自动补上。船旗类型分为中国、中国港澳台、南海周边国家、方便旗（巴拿马、利比里亚、马绍尔群岛等开放登记国）、其他国家、未知船旗。MID 只反映 MMSI 的注册国，个别船会误配或冒用 MMSI，所以这个结果仅供参考。
 
-地图上船舶外圈默认按船旗类型着色，在“船舶外圈颜色”里可以切换回安防等级或距离分区。右侧“船旗”面板按类型筛选，每类下面列出船最多的几个国家。点击船舶后，详情显示在地图左侧的面板里，按 Esc 或 × 关闭。
+地图上船舶外圈默认按船旗类型着色，在“船舶外圈颜色”里可以切换回安防等级或距离分区。右侧“船旗”面板按类型筛选，每类下面列出船最多的几个国家；点类型右边的 ▸ 可展开，按国家单独勾选。点击船舶后，详情显示在地图左侧的面板里，按 Esc 或 × 关闭。
 
 ```bash
 python hifleet/flags.py 412320512 574001230
@@ -271,19 +310,8 @@ python -m unittest discover -s tests -v
 
 ## 清理地图瓦片中的红色虚线
 
-如果红色虚线已经烘焙进 HiFleet 瓦片，可用 `clean_red_dashes.py` 批量清理。脚本只匹配红色明显占优的像素，蓝色线不会进入掩膜；原瓦片不会被覆盖，输出目录保持原有目录结构：
+HiFleet 中文底图把南海诸岛的岛礁画成红色虚线圈，这些虚线已经由 `coastline.py` 改画成蓝色轮廓，所以页面默认底图用的是去掉虚线的 `street-zh-clean` 图层。
 
-```bash
-python clean_red_dashes.py \
-  hifleet/tiles_cache/street-zh \
-  hifleet/tiles_cache/street-zh-clean \
-  --batch
-```
+清理在请求瓦片时自动完成，不需要手动跑脚本：`hifleet_tiles.py` 收到 `/tiles/street-zh-clean/...` 请求时，先取 `street-zh` 原图，再调用 [hifleet/tile_clean.py](hifleet/tile_clean.py) 的 `remove_dashes()` 擦掉虚线，结果另存到 `hifleet/tiles_cache/street-zh-clean/`。原图缓存不改，`coastline.py` 提取轮廓还要用里面的虚线。
 
-先用单个瓦片抽样确认：
-
-```bash
-python clean_red_dashes.py input.png output.png
-```
-
-确认效果后，将网页默认图层的缓存目录改为清理后的目录，或把清理后的文件复制回原目录（建议先备份）。如果地名或道路中的红色也被清理，可提高 `--red-min`、`--radius`，或进一步收紧脚本中的红色阈值。
+`tile_clean.py` 只处理 `regions.py` 里南海诸岛范围内、四周是海的小红块，城市符号、红色地名和大陆沿岸的标注都保留。调整了清理规则后，删掉 `hifleet/tiles_cache/street-zh-clean/` 目录，瓦片会在下次访问时重新生成。
