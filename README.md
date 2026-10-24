@@ -31,7 +31,7 @@ aisfornh/
 ├── storage.py                MySQL 写库：船舶档案和轨迹点缓冲后批量写入
 ├── index.html                前端页面：Leaflet 地图、筛选面板、预警统计、船舶详情
 ├── schema.sql                MySQL 建库建表语句
-├── security_model.yaml       安防威胁度模型的全部可调参数（带编号注释）
+├── security_model.yaml       安防威胁度模型的全部可调参数（注释里的符号与 README 公式对应）
 ├── coastline.geojson         南海诸岛岛礁轮廓（hifleet/coastline.py 生成）
 ├── zones.geojson             所有岛礁融合后的 12 / 24 / 200 海里分层，在他国 24 海里处收住（hifleet/zones.py 生成）
 ├── island_zones.geojson      每个岛礁单独的 12 / 24 海里范围（hifleet/zones.py 生成）
@@ -273,180 +273,281 @@ python hifleet/flags.py 412320512 574001230
 
 后端 `hifleet/security.py` 对合并后的 AIS 船位统一评估，通过 `/ws` 随船位推送 `security` 字段，并每 30 秒更新时效和告警状态。`GET /api/security/model` 返回模型可用性、全部参数与轮廓数；`/healthz` 也包含模型状态。缺少岛礁或分区文件时显示“待评估”，不会当作安全的分区外。
 
+下文公式中的希腊字母和带下标的符号都是可调参数，取值在 `security_model.yaml` 里，每个参数的注释开头写着同一个符号，各节末尾的表格列出了符号与配置键的对应关系。12 / 24 / 200 海里是分区本身（由 `hifleet/zones.py` 生成），不是可调参数。
+
+符号约定：
+
+| 符号 | 含义 | 符号 | 含义 |
+|---|---|---|---|
+| w | 权重 | b | 某项行为的分值 |
+| v | 航速阈值（kn） | R、D | 距离阈值（海里） |
+| T、t | 时长阈值 | φ、ψ、ε | 角度阈值（度） |
+| N | 次数阈值 | Ω | 船型或取值列表 |
+| d | 船到最近岛礁轮廓的距离 | β | 船指向轮廓最近点的方位 |
+
 ### 总体结构
 
 模型分成两条轴：态势分 S 回答“在哪、怎么动”，身份分 I 回答“是谁”。
 
 ```text
-态势分 S = 1 − (1 − 0.9·P)(1 − 0.9·A)(1 − 0.6·B)(1 − 0.7·G)      P 位置 · A 运动 · B 行为 · G 外方集群
-身份分 I = √(船型系数 × 船旗系数)                                   我方力量 I = 0
-威胁度   = 100 × S × (0.3 + 0.7 × I)
-最终等级 = max(分数阈值等级, 硬规则下限)
-处置优先级 = 威胁度 × (1 − 0.4 × 管控度)，与我方力量对峙时 × 1.15
+态势分   S = 1 − (1 − w_P·P)(1 − w_A·A)(1 − w_B·B)(1 − w_G·G)     P 位置 · A 运动 · B 行为 · G 外方集群
+身份分   I = √(C_type(t) × C_flag(g))                              我方力量 I = 0
+威胁度     = 100 × S × (λ + (1 − λ) × I)
+最终等级   = max(分数阈值等级, 硬规则下限)
+处置优先级 = 威胁度 × (1 − μ × Ctrl)，与我方力量对峙时再 × γ
 ```
 
-- 身份用乘法：身份本身不构成威胁，200 海里外的军舰不会报警。身份系数下限 0.3，让我方船只也保留搁浅、抵近这类安全提示。
-- 态势用 noisy-OR：任意一个因子高，S 就高；几个因子都中等时会叠加，不会像线性加权那样被压住。
+- 身份用乘法：身份本身不构成威胁，远在分区外的军舰不会报警。λ 是身份系数下限，让我方船只也保留搁浅、抵近这类安全提示。
+- 态势用 noisy-OR：任意一个因子高，S 就高；几个因子都中等时会叠加，不会像线性加权那样被压住。w 越大，该因子对 S 的影响越大。
 - 附近的我方船只不降低威胁度，只降低处置优先级。威胁度只看目标船自身的位置、行为和身份。管控有效时，目标船掉头、停止逗留、离开 12 海里，威胁度会通过 P、A、B 自然下降。告警按威胁度触发，列表排序按处置优先级。
-
-下面的编号与 `security_model.yaml` 中的编号一一对应，所有系数和阈值都在那里调整。
 
 ### 1. 总评分与等级
 
-分数达到 25 / 50 / 75 分别对应关注 / 预警 / 紧急（1.3）。普通升级需持续 30 秒，降级需持续 120 秒（1.4、1.5）。硬规则命中时立即升级。我方力量的等级只由硬规则决定，它的分数仅用于排序。
+威胁度达到 Θ₁ / Θ₂ / Θ₃ 分别对应关注 / 预警 / 紧急。普通升级需持续 t_up，降级需持续 t_down，用来减少边界跳变。硬规则命中时立即升级。我方力量的等级只由硬规则决定，它的分数仅用于排序。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| λ | `score.identityFloor` | 身份系数下限 |
+| w_P、w_A、w_B、w_G | `score.situationWeights.position / approach / behavior / cluster` | 态势分中四个因子的权重 |
+| Θ₁、Θ₂、Θ₃ | `score.thresholds.attention / warning / urgent` | 关注、预警、紧急的分数阈值 |
+| t_up、t_down | `score.upgradeSeconds / downgradeSeconds` | 升级、降级需持续的秒数 |
 
 ### 2. 数据时效
 
-船位接收超过 2 分钟视为延迟：停用航迹预测，运动因子 A 记为 0，置信度降为低。超过 10 分钟视为过期：返回“待评估”，并清除该船的模型状态。历史在内存保留 30 分钟，最多每 15 秒记一个样本。重复推送和静态资料刷新不累积历史；接收中断超过 2 分钟，连续观察重新开始。时效以本服务的 `receivedAt` 为准。浏览器超过 90 秒未收到该船评估时显示“待评估”。
+船位接收超过 t_fresh 视为延迟：停用航迹预测，运动因子 A 记为 0，置信度降为低。超过 t_stale 视为过期：返回“待评估”，并清除该船的模型状态。历史在内存保留 T_hist，最多每 Δt_s 记一个样本。重复推送和静态资料刷新不累积历史；接收中断超过 t_fresh，连续观察重新开始。时效以本服务的 `receivedAt` 为准。浏览器超过 90 秒未收到该船评估时显示“待评估”。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| t_fresh | `data.freshSeconds` | 延迟阈值 |
+| t_stale | `data.staleSeconds` | 过期阈值，须大于 t_fresh |
+| T_hist | `data.historyMinutes` | 历史保留时长 |
+| Δt_s | `data.sampleSeconds` | 历史采样最小间隔 |
 
 ### 3. 位置因子 P
 
-按到最近岛礁**轮廓面**的距离做分段线性插值，在 12 海里线两侧不跳变：
+按到最近岛礁**轮廓面**的距离 d，在节点 (d_i, p_i) 之间做分段线性插值，所以 12 海里线两侧不会跳变；d 超过最后一个节点时 P = 0。
 
-| 距离 (nm) | 0 | 12 | 24 | 60 | 200 | >200 |
-|---|---|---|---|---|---|---|
-| P | 1.0 | 0.85 | 0.55 | 0.25 | 0.05 | 0 |
+```text
+P(d) = p_i + (p_{i+1} − p_i) × (d − d_i) / (d_{i+1} − d_i)，   d_i ≤ d ≤ d_{i+1}
+```
 
-最近距离指到 `coastline.geojson` 轮廓面的距离，轮廓内部为 0。不在我方分层里的船（200 海里外，或在他国 24 海里收住线外）P 为 0，逗留、反复机动、漂航、AIS 静默这些按距离判断的行为也不计分；进入 12 / 24 海里的时间按收住后的分层计算。“最近轮廓方位”β 指船指向轮廓上最近点的方位，不是指向岛礁中心。
+最近距离指到 `coastline.geojson` 轮廓面的距离，轮廓内部为 0。不在我方分层里的船（200 海里外，或在他国 24 海里收住线外）P 为 0，逗留、反复机动、漂航、AIS 静默这些按距离判断的行为也不计分；进入 12 / 24 海里的时间按收住后的分层计算。方位 β 指船指向轮廓上最近点的方位，不是指向岛礁中心。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| (d_i, p_i) | `position.curve` | 插值节点 [距离, P]，d_0 = 0，距离递增 |
 
 ### 4. 运动因子 A（航速、航向）
 
-航迹按有效 COG / SOG 匀速外推，最长 6 小时，每 5 分钟采样一段大地线。系统求出它与 12 / 24 / 200 海里累计区域的进入时间，以及与所有轮廓的最近会遇距离 DCPA 和到达时间 TCPA。船速低于 0.5 kn 时不预测。
+航迹按有效 COG / SOG 匀速外推，最长 T_pred，每 Δt_pred 采样一段大地线。系统求出它与 12 / 24 / 200 海里累计区域的进入时间 T₁₂、T₂₄，以及与所有轮廓的最近会遇距离 DCPA 和到达时间 TCPA。船速低于 v_min 时不预测。
 
 ```text
-A12  = exp(−T12 / 60)          只对 12 海里外的船计算
-A24  = 0.6 × exp(−T24 / 60)    只对 24 海里外的船计算
-Acpa = max(0, 1 − DCPA / 12) × exp(−TCPA / 60) × (d − DCPA) / d    只在航迹会比当前更接近时计算
-A    = max(A12, A24, Acpa, 船首向项)
+A₁₂   = exp(−T₁₂ / τ)                                            只对 12 海里外的船计算
+A₂₄   = α × exp(−T₂₄ / τ)                                        只对 24 海里外的船计算
+A_cpa = max(0, 1 − DCPA / D_cpa) × exp(−TCPA / τ) × (d − DCPA) / d   只在航迹会比当前更接近时计算
+A     = max(A₁₂, A₂₄, A_cpa, 船首向项)
 ```
 
-航速通过进入时间起作用。例如两艘船都在 30 海里外正对岛礁航行：20 kn 的船 54 分钟后进入 12 海里，A12 ≈ 0.41；5 kn 的船 216 分钟后进入，A12 ≈ 0.03。已在 12 海里内且正在离开的船，A 为 0。`(d − DCPA) / d` 这一项让平行擦过的船不会只因为本来就近而得高分。
+航速通过进入时间起作用：同样正对岛礁航行，航速越快，T₁₂ 越短，A₁₂ 越大。τ 越小，A 对远处来船越不敏感。已在 12 海里内且正在离开的船，A 为 0。`(d − DCPA) / d` 这一项让平行擦过的船不会只因为本来就近而得高分。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| T_pred | `approach.predictionMinutes` | 航迹预测窗口 |
+| Δt_pred | `approach.predictionStepMinutes` | 预测采样步长 |
+| v_min | `approach.minSpeedKn` | 低于此航速不预测 |
+| τ | `approach.timeScaleMinutes` | 时间衰减常数 |
+| α | `approach.entry24Factor` | 预计进入 24 海里的系数 |
+| D_cpa | `approach.cpaScaleNm` | 最近会遇距离分的尺度 |
+| v_close | `approach.closingReportKn` | 12 海里内说明“正在接近”的接近速度阈值 |
 
 ### 5. 船首向因子
 
-- 低速（< 1 kn）时 COG 不可信，改用船首向判断：从船位沿船首向画一条 24 海里射线，与任意轮廓相交时，A 至少为 0.3。射线判断不依赖单个最近点，狭长礁盘也适用。
-- 转向先兆：5 分钟内船首向与最近轮廓方位的夹角减小 ≥ 30°，转向后夹角 ≤ 45°，且 COG 尚未跟上时，A 至少为 0.5 × P。
+- 低速（< v_hdg）时 COG 不可信，改用船首向判断：从船位沿船首向画一条长 R_ray 的射线，与任意轮廓相交时，A 至少为 a_hdg。射线判断不依赖单个最近点，狭长礁盘也适用。
+- 转向先兆：T_turn 内船首向与方位 β 的夹角减小 ≥ Δψ，转向后夹角 ≤ ψ_max，且 COG 尚未跟上时，A 至少为 η × P。
 - 船首向仍**不替代缺失的 COG** 做航迹预测。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| v_hdg | `heading.lowSpeedKn` | 低于此航速改用船首向 |
+| R_ray | `heading.rayNm` | 船首向射线长度 |
+| a_hdg | `heading.lowSpeedFloor` | 低速船头对岛时 A 的下限 |
+| T_turn | `heading.turnWindowMinutes` | 转向先兆观察窗口 |
+| Δψ | `heading.turnTowardDeg` | 夹角至少减小的度数 |
+| ψ_max | `heading.turnTowardMaxOffsetDeg` | 转向后夹角上限 |
+| η | `heading.turnTowardFactor` | 转向先兆时 A 的下限系数 |
 
 ### 6. 行为因子 B（各项取最大值）
 
-| 编号 | 行为 | 条件 | B |
+```text
+B = max(b_loi 或 b_loi⁺, b_turn, b_work, b_mis, b_dr, b_kin, b_gap, b_prot)    只取实际命中的项
+```
+
+| 编号 | 行为 | 条件 | 分值 |
 |---|---|---|---|
-| 6.1 | 逗留 | 24 海里内航速 ≤ 2 kn 持续 ≥ 10 分钟 | 0.8，12 海里内为 1.0 |
-| 6.2 | 反复机动 | 24 海里内，30 分钟内出现 ≥ 2 次 ≥ 45° 转向，转向前后航速均 ≥ 2 kn | 0.5 |
-| 6.3 | 作业航速 | 12 海里内按船型作业航速持续 ≥ 10 分钟（捕捞 2–5 kn，疏浚 0–3 kn，潜水 0–2 kn，科考 0–5 kn） | 0.7 |
-| 6.4 | 航速与船型不符 | 持续 5 分钟高于该船型典型上限的 1.2 倍（如渔船 > 18 kn） | 0.6，并降低置信度 |
-| 6.5 | 航首向背离 | 见下文 | 0.3 |
-| 6.6 | 船位与报告运动不一致 | 30 分钟内出现 ≥ 3 次 | 0.6，并降低置信度 |
-| 6.7 | AIS 静默后重现 | 失联 > 30 分钟后重新出现在 24 海里内，此后保留 30 分钟 | 0.7 |
-| 6.8 | 我方民船受威胁 | 目标为外籍军舰、执法船或科考船：Σ 我方民船权重 × w(d)（渔船 1.0，其他 0.5） | 最多 1.0 |
+| 6.1 | 逗留 | R_loi 内航速 ≤ v_loi 持续 ≥ T_loi | 12 海里外 b_loi，12 海里内 b_loi⁺ |
+| 6.2 | 反复机动 | R_loi 内，T_hist 内出现 ≥ N_turn 次 ≥ φ_turn 的转向，转向前后航速均 ≥ v_turn | b_turn |
+| 6.3 | 作业航速 | 12 海里内，航速位于船型 t 的作业区间 [v_lo(t), v_hi(t)]，持续 ≥ T_work | b_work |
+| 6.4 | 航速与船型不符 | 航速 > ρ × v_max(t)，持续 ≥ T_mis | b_mis，并降低置信度 |
+| 6.5 | 航首向背离 | 见下文 | b_dr |
+| 6.6 | 船位与报告运动不一致 | T_hist 内出现 ≥ N_kin 次 | b_kin，并降低置信度 |
+| 6.7 | AIS 静默后重现 | 失联 > T_gap 后重新出现在 R_gap 内，此后保留 T_mem | b_gap |
+| 6.8 | 我方民船受威胁 | 外籍目标船型属于 Ω_prot 时，`b_prot = min(1, Σ ω(t) × w(d))`，对附近每艘我方民船求和 | b_prot |
 
 6.5 航首向背离：船首向与对地航向不一致大多有正常原因，判断前先逐一排除：
 
-1. 允许偏角随航速变化，为 `asin(min(1, 2 kn / SOG)) + 10°`：3 kn 时 52°，6 kn 时 29°，15 kn 时 18°。
-2. 5 分钟窗口内至少 3 个样本超过允许偏角才算持续背离，单条报文的抖动直接忽略。
-3. 船首向几乎不变而 COG 在变：判为传感器卡死，写入数据限制。
-4. 夹角 ≥ 160°：判为倒车或罗经配置错误，写入数据限制。
-5. AIS 导航状态为受限操纵（3），或 0.5 海里内有同速同向的拖船：按作业或拖带处理，只写说明。
-6. 排除以上原因后，在 24 海里内的才计 0.3 分；24 海里外只写说明。
+1. 只判断航速 ≥ v_dr 的船。允许偏角随航速变化：`φ_allow = asin(min(1, c / SOG)) + δ`。船越慢，允许偏角越大。
+2. T_dr 窗口内至少 N_dr 个样本超过 φ_allow 才算持续背离，单条报文的抖动直接忽略。
+3. 船首向变化 < ε_hdg 而 COG 变化 > ε_cog：判为传感器卡死，写入数据限制。
+4. 夹角 ≥ φ_rev：判为倒车或罗经配置错误，写入数据限制。
+5. AIS 导航状态属于 Ω_nav（如受限操纵），或 R_tow 内有 Ω_tow 船型、航速差 < Δv_tow、航向差 < Δφ_tow：按作业或拖带处理，只写说明。
+6. 排除以上原因后，在 R_dr 内的才计 b_dr；R_dr 外只写说明。
 
-6.6 船位与报告运动不一致：用间隔 3–10 分钟的两个船位推算航速、航向，与报告的 SOG / COG 比较。推算航速 > 50 kn 判为船位跳变。航向稳定时，航速差 > max(2 kn, 30%) 判为航速不符；航速 ≥ 3 kn 时，航向差 > 30° 判为航向不符。转向过程中，位移会比航程短，所以这时只检查船位跳变。这一项比船首向背离更能发现数据伪造，因为船首向也是船自己报的。
+6.6 船位与报告运动不一致：用间隔在 [Δt_min, Δt_max] 内的两个船位推算航速、航向，与报告的 SOG / COG 比较。
+
+- 推算航速 > v_jump：判为船位跳变。
+- 两端 COG 相差 ≤ ε_steady（航向稳定）时：推算航速与 SOG 之差 > max(Δv_kin, r_kin × SOG)，判为航速不符；若 SOG ≥ v_dr，推算航向与 COG 之差 > Δφ_kin，判为航向不符。
+- 转向过程中位移比航程短，只检查船位跳变。
+
+这一项比船首向背离更能发现数据伪造，因为船首向也是船自己报的。
+
+| 符号 | 配置键 | 符号 | 配置键 |
+|---|---|---|---|
+| v_loi | `behavior.loiterSpeedKn` | T_loi | `behavior.loiterMinutes` |
+| R_loi | `behavior.loiterZoneNm` | b_loi、b_loi⁺ | `behavior.loiterScore / loiterScoreInner` |
+| φ_turn | `behavior.turnDeg` | N_turn | `behavior.turnCount` |
+| v_turn | `behavior.turnMinSpeedKn` | b_turn | `behavior.turnScore` |
+| [v_lo(t), v_hi(t)] | `behavior.workSpeedKn` | T_work | `behavior.workMinutes` |
+| b_work | `behavior.workScore` | v_max(t) | `behavior.typicalMaxSpeedKn` |
+| ρ | `behavior.mismatchRatio` | T_mis | `behavior.mismatchMinutes` |
+| b_mis | `behavior.mismatchScore` | v_dr | `behavior.driftMinSpeedKn` |
+| c | `behavior.maxCurrentKn` | δ | `behavior.driftMarginDeg` |
+| T_dr | `behavior.driftWindowMinutes` | N_dr | `behavior.driftMinSamples` |
+| R_dr | `behavior.driftZoneNm` | b_dr | `behavior.driftScore` |
+| ε_hdg | `behavior.headingStuckDeg` | ε_cog | `behavior.headingStuckCogDeg` |
+| φ_rev | `behavior.reverseMinDeg` | Ω_tow | `behavior.towTypes` |
+| R_tow | `behavior.towDistanceNm` | Δv_tow | `behavior.towSpeedDiffKn` |
+| Δφ_tow | `behavior.towCourseDiffDeg` | Ω_nav | `behavior.driftExplainedNavStatus` |
+| Δt_min | `behavior.kinematicMinSeconds` | Δt_max | `behavior.kinematicMaxSeconds` |
+| ε_steady | `behavior.kinematicSteadyDeg` | Δv_kin | `behavior.kinematicSpeedDiffKn` |
+| r_kin | `behavior.kinematicSpeedDiffRatio` | Δφ_kin | `behavior.kinematicCourseDiffDeg` |
+| v_jump | `behavior.jumpSpeedKn` | N_kin | `behavior.kinematicMinCount` |
+| b_kin | `behavior.kinematicScore` | T_gap | `behavior.gapMinutes` |
+| R_gap | `behavior.gapZoneNm` | b_gap | `behavior.gapScore` |
+| T_mem | `behavior.gapMemoryMinutes` | T_forget | `behavior.gapForgetHours`（船位清除后记住最后出现时间的时长） |
+| Ω_prot | `behavior.protectTypes` | ω(t)、ω₀ | `behavior.protectWeights`（`default` 即 ω₀） |
 
 ### 7. 邻船与外方集群
 
-只统计 10 海里内数据新鲜的船，距离权重 `w(d) = exp(−d / 3 nm)`：0.5 海里约 0.85，2 海里约 0.51，5 海里约 0.19。邻船信息取其上一次评估的结果（最多晚一个刷新周期），通过 0.2° 网格索引查询。
+只统计 R_nb 内数据新鲜的船，每艘邻船按距离加权：
 
-- 7.4–7.7 外方集群 G：只对外籍目标计算，`G = 1 − exp(−Σ g × m × w(d) / 3)`。
-  - g 为船旗关系：同一国家 1.0；同属一个关注方分组（如同为声索国）但国家不同 0.4；其他 0。
-  - m 为运动协同：两船都在逗留，或航向差 < 20° 且航速差 < 2 kn 时为 1，否则为 0.3。
-  - 货船、油轮、客船不计入集群，避免把航道上同向行驶的商船当成编队。
-- 7.8 护渔编队：外籍渔船 5 海里内有同国执法船或军舰时，船型系数从 0.6 提到 0.8。
-- 7.9 管控度：只对外籍目标计算，`Ctrl = 1 − exp(−Σ k × w(d))`，k 按我方船型取值（军舰、执法 1.0，科考 0.5）。处置优先级最多折减 40%，例如 1 艘海警在 2 海里处约折减 16%。
-- 7.10 对峙：我方力量与外籍军舰或执法船相距 1 海里以内时，标记为对峙，处置优先级 × 1.15（上限 100）。
+```text
+w(d) = exp(−d / d₀)
+```
+
+d₀ 越大，远处邻船的影响越大。邻船信息取其上一次评估的结果（最多晚一个刷新周期），通过边长 Δg 的网格索引查询。
+
+- 外方集群 G：只对外籍目标计算，`G = 1 − exp(−Σ g × m × w(d) / κ)`。κ 越大，需要越多邻船才能把 G 推高。
+  - g 为船旗关系：同一国家为 g₁；同属一个关注方分组（如同为声索国）但国家不同为 g₂；其他为 0。
+  - m 为运动协同：两船都在逗留，或航向差 < Δφ_cl 且航速差 < Δv_cl 时为 1，否则为 m₀。
+  - Ω_excl 中的船型不计入集群，避免把航道上同向行驶的商船当成编队。
+- 护渔编队：外籍 Ω_escT 船在 R_esc 内有同国 Ω_esc 船时，船型系数提高到 c_esc。
+- 管控度：只对外籍目标计算，`Ctrl = 1 − exp(−Σ k(t) × w(d))`，k(t) 按我方船型取值。处置优先级 = 威胁度 × (1 − μ × Ctrl)，μ 是最大折减比例。
+- 对峙：外籍目标属于 Ω_so，且我方力量在 R_so 内时，标记为对峙，处置优先级再 × γ（上限 100）。
 
 详情面板列出参与计算的邻船，包括距离、敌我和角色（集群、护航、伴随、被贴近、我方管控、对峙），每个分数都能追溯到具体是哪几艘船。
 
+| 符号 | 配置键 | 符号 | 配置键 |
+|---|---|---|---|
+| R_nb | `neighbors.radiusNm` | d₀ | `neighbors.distanceScaleNm` |
+| Δg | `neighbors.gridDeg` | κ | `neighbors.clusterSaturation` |
+| g₁ | `neighbors.clusterSameCountry` | g₂ | `neighbors.clusterSameGroup` |
+| Δφ_cl | `neighbors.clusterCourseDiffDeg` | Δv_cl | `neighbors.clusterSpeedDiffKn` |
+| m₀ | `neighbors.clusterLoose` | Ω_excl | `neighbors.clusterExcludeTypes` |
+| Ω_escT | `neighbors.escortTargetTypes` | Ω_esc | `neighbors.escortTypes` |
+| R_esc | `neighbors.escortNm` | c_esc | `neighbors.escortTypeFactor` |
+| k(t) | `neighbors.controlWeights` | μ | `neighbors.controlMaxReduction` |
+| Ω_so | `neighbors.standoffTypes` | R_so | `neighbors.standoffNm` |
+| γ | `neighbors.standoffBoost` | | |
+
 ### 8. 身份因子 I
 
-`I = √(船型系数 × 船旗系数)`，用几何平均，避免单一维度把结果拉到极端。
+```text
+I = √(C_type(t) × C_flag(g))     t 为船型，g 为船旗分组
+```
 
-| 船型 | 系数 | 船型 | 系数 |
-|---|---|---|---|
-| 军舰 | 1.0 | 拖船、服务船、其他船舶 | 0.5 |
-| 科考/调查船 | 0.85 | 游艇、帆船、搜救船 | 0.4 |
-| 疏浚/水下作业、执法/公务船 | 0.8 | 油轮 | 0.3 |
-| 潜水作业 | 0.7 | 货船 | 0.25 |
-| 捕捞船、高速船、未知类型 | 0.6 | 客船、引航船 | 0.2 |
+用几何平均，避免单一维度把结果拉到极端。C_type(t) 按船型取值，未列出的船型按“其他船舶”。C_flag(g) 按船旗分组取值：国家代码按 `flagGroups` 的顺序匹配，第一个命中的分组生效；没有命中任何分组的国家取 C_other，MMSI 无法推断船旗时取 C_unk。
 
-| 船旗分组 | 国家/地区 | 系数 |
-|---|---|---|
-| 中国 | CN | 0.1 |
-| 中国港澳 | HK、MO | 0.2 |
-| 中国台湾 | TW | 0.35 |
-| 南海声索国 | VN、PH、MY、BN | 1.0 |
-| 域外军事存在国 | US、JP、AU、GB、FR、IN、CA | 0.9 |
-| 其他周边国家 | ID、SG、TH、KH | 0.5 |
-| 方便旗 | PA、LR、MH 等 | 0.4 |
-| 其他国家 | — | 0.3 |
-| 未知船旗 | — | 0.7 |
+敌我划分：
 
-敌我划分（8.5、8.6）：
-
-- 我方力量：船旗分组属于 `ownGroups`（默认只有中国），且船型为军舰或执法/公务船。我方力量的 I 为 0。
-- 我方民船：属于 `ownGroups` 的其他船。港澳台是否算我方民船，在 `ownGroups` 里增删即可。
-- 关注方：南海声索国、域外军事存在国。
+- 我方力量：船旗分组属于 Ω_own，且船型属于 Ω_force。我方力量的 I 为 0。
+- 我方民船：属于 Ω_own 的其他船。港澳台是否算我方民船，在 Ω_own 里增删即可。
+- 关注方：船旗分组属于 Ω_concern。
 - 中立：其他外籍船。
-- 未知：船旗未知，默认按外籍套用硬规则（9.8）。
+- 未知：船旗未知，是否按外籍套用硬规则由 F_unk 决定。
 
-目前还没有 MMSI 白名单，我方力量完全依赖“中国籍 + HiFleet 船型”推断。执法/公务船、科考/调查船已从原来的“服务船”中拆分出来。服务启动时，`hifleet/ship_info_cache.json` 中已缓存的船会按新规则重新归类。
+目前还没有 MMSI 白名单，我方力量完全依赖“船旗 + HiFleet 船型”推断。执法/公务船、科考/调查船已从原来的“服务船”中拆分出来。服务启动时，`hifleet/ship_info_cache.json` 中已缓存的船会按新规则重新归类。
 
 这里的船旗分组只用于威胁度计算。右侧“船旗”筛选面板仍使用 `hifleet/flags.py` 的分组，两者相互独立。
+
+| 符号 | 配置键 | 含义 |
+|---|---|---|
+| C_type(t) | `identity.typeFactors` | 船型系数 |
+| g、C_flag(g) | `identity.flagGroups`（每组的 `factor`） | 船旗分组及其系数 |
+| C_other | `identity.otherFlagFactor` | 未命中任何分组的国家 |
+| C_unk | `identity.unknownFlagFactor` | 船旗未知 |
+| Ω_own | `identity.ownGroups` | 我方船旗分组 |
+| Ω_force | `identity.ownForceTypes` | 我方力量船型 |
+| Ω_concern | `identity.concernGroups` | 关注方船旗分组 |
 
 ### 9. 硬规则（等级下限，命中即立即升级）
 
 | 编号 | 条件 | 下限 |
 |---|---|---|
-| 9.1 | 外籍军舰、执法船或科考船位于 12 海里内，或预计 30 分钟内进入 | 紧急 |
-| 9.2 | 外籍船进入 12 海里。货船、油轮、客船正常航行时按过境豁免，逗留或作业不豁免 | 预警 |
-| 9.3 | 外籍船预计 10 分钟内进入 12 海里 | 预警 |
-| 9.4 | 外籍疏浚或潜水作业船在 12 海里内持续作业 | 预警 |
-| 9.5 | 当前在 1 海里外，预测 30 分钟内距轮廓不足 1 海里 | 紧急（我方船只为关注） |
-| 9.6 | 外籍船在 24 海里内逗留 | 关注 |
-| 9.7 | 外籍军舰或执法船在 2 海里内贴近我方渔船 | 预警 |
+| 9.1 | 外籍 Ω_sens 船位于 12 海里内，或预计 T_sens 内进入 | 紧急 |
+| 9.2 | 外籍船进入 12 海里。Ω_transit 船型正常航行时按过境豁免，逗留或作业不豁免 | L_in |
+| 9.3 | 外籍船预计 T_entry 内进入 12 海里 | 预警 |
+| 9.4 | 外籍 Ω_dredge 船在 12 海里内持续作业（6.3） | 预警 |
+| 9.5 | 当前在 D_ca 外，预测 T_ca 内距轮廓不足 D_ca | 紧急（我方船只为关注） |
+| 9.6 | 外籍船在 R_loi 内逗留（6.1） | L_loi |
+| 9.7 | 外籍 Ω_har 船在 R_har 内贴近我方 Ω_harT 船 | 预警 |
+| 9.8 | 船旗未知时，F_unk 为真则按外籍套用 9.2–9.7 | — |
 
 详情面板会列出命中的硬规则，以及分数等级与最终等级之间的差别。
+
+| 符号 | 配置键 | 符号 | 配置键 |
+|---|---|---|---|
+| Ω_sens | `rules.sensitiveTypes` | T_sens | `rules.sensitiveEntryMinutes` |
+| L_in | `rules.foreignInsideLevel` | Ω_transit | `rules.foreignInsideTransitExempt` |
+| T_entry | `rules.foreignEntryMinutes` | Ω_dredge | `rules.dredgeTypes` |
+| D_ca | `rules.closeApproachNm` | T_ca | `rules.closeApproachMinutes` |
+| L_loi | `rules.foreignLoiterLevel` | Ω_har | `rules.harassTypes` |
+| Ω_harT | `rules.harassTargetTypes` | R_har | `rules.harassNm` |
+| F_unk | `rules.unknownFlagIsForeign` | | |
 
 ### 10. 置信度
 
 置信度是规则标签，没有经过概率校准：
 
 - 数据延迟，或运动字段缺失：低。
-- 历史观察 ≥ 10 分钟，且两个数据源航速一致：高。
+- 历史观察 ≥ T_conf，且两个数据源航速一致：高。
 - 其他情况：中。
-- 船型未知时最高为中。
-- 出现航速与船型不符（6.4）或船位与报告运动不一致（6.6）时，再降一档。
+- 船型未知时最高为 q_unk。
+- q_down 为真时，出现航速与船型不符（6.4）或船位与报告运动不一致（6.6），再降一档。
 
-### 典型场景（合成岛礁、实际运行结果）
-
-| 场景 | P | A | B | S | I | 威胁度 | 等级 |
-|---|---|---|---|---|---|---|---|
-| 美国军舰以 18 kn 从 18 海里处驶向岛礁 | 0.70 | 0.72 | 0 | 0.87 | 0.95 | 84 | 紧急（9.1） |
-| 越南渔船在 8 海里处以 3 kn 作业 30 分钟 | 0.90 | 0 | 0.70 | 0.89 | 0.78 | 75 | 预警（9.2 / 9.6） |
-| 中国渔船，同上 | 0.90 | 0 | 0.70 | 0.89 | 0.24 | 42 | 关注 |
-| 巴拿马籍货船在 40 海里处过境 | 0.42 | 0 | 0 | 0.38 | 0.32 | 20 | 常态 |
-| 未知船旗、未知船型，在 20 海里处逗留 | 0.65 | 0 | 0.80 | 0.78 | 0.65 | 59 | 预警 |
-| 中国海警船在 5 海里内航行 | 0.94 | 0 | 0 | 0.84 | 0 | 25 | 常态（我方力量） |
-
-越南渔船的结果是 74.9，刚好低于紧急阈值 75，所以显示为预警。
+| 符号 | 配置键 |
+|---|---|
+| T_conf | `confidence.highObservedMinutes` |
+| q_unk | `confidence.unknownTypeCap` |
+| q_down | `confidence.anomalyDowngrade` |
 
 ### 修改参数
 
-参数文件是项目根目录的 `security_model.yaml`，修改后重启 `python server.py` 生效。所有可调参数都在这个文件里，并按上面的编号注释。加载时会严格校验，以下情况都会拒绝启动：
+参数文件是项目根目录的 `security_model.yaml`，修改后重启 `python server.py` 生效。看 README 里的公式找到想调的符号，再到配置文件里搜同一个符号，就能找到对应的键。加载时会严格校验，以下情况都会拒绝启动：
 
 - 缺少配置项，或出现未知配置项（防止拼写错误被静默忽略）
 - 负数
-- 阈值不递增
-- 系数超出 0–1
+- Θ₁ < Θ₂ < Θ₃ 不成立，或 t_fresh ≥ t_stale
+- 权重、分值、系数超出 0–1
 - 引用了不存在的船旗分组或等级
 
 分区宽度由 `hifleet/zones.py` 生成，不在这个文件里。
