@@ -121,7 +121,7 @@
     <div id="map" aria-label="南海 AIS 船舶地图"></div>
     <div class="side">
       <section class="panel security-panel" aria-labelledby="security-title">
-        <div class="filters-header"><span id="security-title" class="filters-title">岛礁安防预警</span><span class="subtitle">模型 v1.0</span></div>
+        <div class="filters-header"><span id="security-title" class="filters-title">岛礁安防预警</span><span class="subtitle">模型 v2.0</span></div>
         <div id="security-summary"></div>
         <div class="security-note">按当前船型、船旗筛选统计 · 点击等级查看船舶</div>
         <label class="security-note" for="ring-mode">船舶外圈颜色</label>
@@ -443,7 +443,7 @@
         '未知类型': '#c6d4dc', '捕捞船': '#f2bd54', '拖船': '#f28c8c',
         '疏浚/水下作业': '#d6a15d', '潜水作业': '#a88bea', '军舰': '#e56b9f',
         '帆船': '#67d6b0', '游艇': '#52c7df', '高速船': '#64a7f3',
-        '引航船': '#f4a261', '搜救船': '#ff6b6b', '服务船': '#9cc96b',
+        '引航船': '#f4a261', '搜救船': '#ff6b6b', '服务船': '#9cc96b', '执法/公务船': '#ff8fab', '科考/调查船': '#7dd3fc',
         '客船': '#c18cf2', '货船': '#4db6ac', '油轮': '#d6c15d', '其他船舶': '#91aec3'
       };
       const TYPE_ORDER = Object.keys(TYPE_COLORS);
@@ -514,19 +514,19 @@
         warnListSwatch.style.setProperty('--warn-color', level.color);
         const items = list
           .slice()
-          .sort((a, b) => (b.security?.score ?? -1) - (a.security?.score ?? -1) || Number(a.mmsi) - Number(b.mmsi))
+          .sort((a, b) => (b.security?.priority ?? -1) - (a.security?.priority ?? -1) || Number(a.mmsi) - Number(b.mmsi))
           .map(v => {
             const li = document.createElement('li');
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'warn-item';
             const mmsi = document.createElement('strong');
-            mmsi.textContent = `${v.name || v.mmsi} · ${format(v.security?.score)} 分`;
+            mmsi.textContent = `${v.name || v.mmsi} · 威胁度 ${format(v.security?.score)} · 处置 ${format(v.security?.priority)}`;
             const pos = document.createElement('span');
             pos.textContent = `MMSI ${v.mmsi} · ${securityLevel(v).label} · 距轮廓 ${format(v.security?.distanceNm, ' 海里')}`;
             const reason = document.createElement('span');
             reason.className = 'risk-reason';
-            reason.textContent = v.security?.reasons?.slice(-1)[0] || '尚未收到模型评估';
+            reason.textContent = v.security?.rules?.[0] || v.security?.reasons?.slice(-1)[0] || '尚未收到模型评估';
             btn.append(mmsi, pos, reason);
             btn.addEventListener('click', () => flyToVessel(String(v.mmsi)));
             li.append(btn);
@@ -577,14 +577,15 @@
       fetch('/api/security/model').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(model => {
         const el = document.getElementById('security-model-info');
         if (!model.available) { el.textContent = model.error || '区域模型不可用'; return; }
-        const c = model.config;
-        staleAfterSeconds = c.staleSeconds;
-        el.textContent = `空间 ${Math.round(c.weights.spatial * 100)}% · 接近 ${Math.round(c.weights.approach * 100)}% · 行为 ${Math.round(c.weights.behavior * 100)}%。`
-          + `关注 ≥${c.thresholds.attention}，预警 ≥${c.thresholds.warning}，紧急 ≥${c.thresholds.urgent}；`
-          + `${c.warningEntryMinutes}/${c.urgentEntryMinutes} 分钟内进入 12 海里分别触发预警/紧急；`
-          + `${c.closeApproachMinutes} 分钟内距轮廓 ≤${c.closeApproachNm} 海里触发紧急。`
-          + `普通升级确认 ${c.upgradeSeconds} 秒，降级 ${c.downgradeSeconds} 秒；直接触发条件立即升级。`
-          + `预测最长 ${c.predictionMinutes / 60} 小时；超过 ${c.freshSeconds / 60} 分钟未更新停用预测，${c.staleSeconds / 60} 分钟清除。`
+        const c = model.config, w = c.score.situationWeights, t = c.score.thresholds;
+        staleAfterSeconds = c.data.staleSeconds;
+        el.textContent = `威胁度 = 100 × 态势 S × (${c.score.identityFloor} + ${(1 - c.score.identityFloor).toFixed(1)} × 身份 I)。`
+          + `S = 1 − (1 − ${w.position}P)(1 − ${w.approach}A)(1 − ${w.behavior}B)(1 − ${w.cluster}G)，`
+          + `P 位置、A 运动与船首向、B 行为、G 外方集群；I = √(船型系数 × 船旗系数)，我方力量为 0。`
+          + `关注 ≥${t.attention}，预警 ≥${t.warning}，紧急 ≥${t.urgent}；硬规则（外籍船进入 12 海里、外籍军舰/执法/科考船、危险接近、逗留、贴近我方渔船等）直接抬高等级。`
+          + `附近我方船只不降低威胁度，只降低处置优先级（最多 ${Math.round(c.neighbors.controlMaxReduction * 100)}%）。`
+          + `普通升级确认 ${c.score.upgradeSeconds} 秒，降级 ${c.score.downgradeSeconds} 秒。`
+          + `预测最长 ${c.approach.predictionMinutes / 60} 小时；超过 ${c.data.freshSeconds / 60} 分钟未更新停用预测，${c.data.staleSeconds / 60} 分钟清除。`
           + `${model.targetCount} 个轮廓。${model.note}`;
       }).catch(() => { document.getElementById('security-model-info').textContent = '模型信息加载失败，请检查后端连接。'; });
 
@@ -852,26 +853,32 @@
         const s = v.security;
         if (!s) return '<div class="security-details">安防模型待评估</div>';
         const level = securityLevel(v);
-        const names = { spatial: '空间敏感', approach: '接近紧迫', behavior: '行为特征' };
-        const factors = Object.entries(s.components || {}).map(([key, value]) => {
-          const max = (s.weights?.[key] || 1) * 100;
-          return `<div class="security-factor"><span>${names[key] || key}</span><span class="security-bar"><i style="width:${Math.min(100, value / max * 100)}%"></i></span><span>${value.toFixed(1)}/${Math.round(max)}</span></div>`;
-        }).join('');
+        const names = { position: '位置 P', approach: '运动 A', behavior: '行为 B', cluster: '集群 G', situation: '态势 S', identity: '身份 I' };
+        const factors = Object.entries(s.factors || {}).map(([key, value]) =>
+          `<div class="security-factor"><span>${names[key] || key}</span><span class="security-bar"><i style="width:${Math.min(100, value * 100)}%"></i></span><span>${value.toFixed(2)}</span></div>`).join('');
         const pending = s.pendingLevel ? ` · 正在确认${ALL_BY_KEY['security:' + s.pendingLevel]?.label || ''}` : '';
-        const rules = s.ruleLevel && s.ruleLevel !== 'normal' ? '<p>直接告警条件生效，等级可能高于评分等级。</p>' : '';
-        return `<div class="security-details"><span class="security-badge" style="--risk-color:${level.color}">${level.label} · ${format(s.score)} 分</span>`
-          + `<p>数据可信度：${escapeHtml(s.confidence)} · 船位接收距评估 ${format(s.dataAgeSeconds, ' 秒')}${pending}</p>${factors}${rules}`
+        const rules = (s.rules || []).length ? `<p>直接告警条件：</p><ul>${s.rules.map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>` : '';
+        const id = s.identity || {};
+        const neighbors = (s.neighbors || []).length
+          ? `<p>参与计算的邻船：</p><ul>${s.neighbors.map(n => `<li>${escapeHtml(n.name || n.mmsi)} · ${escapeHtml(n.sideLabel)}${escapeHtml(n.type)} · ${n.distanceNm.toFixed(1)} 海里 · ${escapeHtml(n.role)}</li>`).join('')}</ul>` : '';
+        return `<div class="security-details"><span class="security-badge" style="--risk-color:${level.color}">${level.label} · 威胁度 ${format(s.score)}</span>`
+          + `<p>处置优先级 ${format(s.priority)}${s.controlNote ? ` · ${escapeHtml(s.controlNote)}` : ''}</p>`
+          + `<p>数据可信度：${escapeHtml(s.confidence)} · 船位接收距评估 ${format(s.dataAgeSeconds, ' 秒')}${pending}</p>`
+          + `<p>敌我：${escapeHtml(id.sideLabel || '—')} · ${escapeHtml(id.flagGroupLabel || '—')}（系数 ${format(id.flagFactor)}）· ${escapeHtml(id.type || '—')}（系数 ${format(id.typeFactor)}）</p>`
+          + `${factors}${rules}`
           + `<table><tr><td>最近轮廓</td><td>${escapeHtml(s.nearestTarget?.name || '—')}</td></tr>`
           + `<tr><td>距轮廓</td><td>${format(s.distanceNm, ' 海里')}</td></tr>`
+          + `<tr><td>轮廓方位</td><td>${format(s.bearing, '°')}</td></tr>`
           + `<tr><td>接近速度</td><td>${format(s.closingKn, ' kn')}（正值接近）</td></tr>`
           + `<tr><td>预测最近距离</td><td>${format(s.dcpaNm, ' 海里')}</td></tr>`
           + `<tr><td>到最近点时间</td><td>${format(s.tcpaMinutes, ' 分钟')}</td></tr>`
           + `<tr><td>预测接近对象</td><td>${escapeHtml(s.predictedTarget?.name || '—')}</td></tr>`
           + [12, 24, 200].map(b => `<tr><td>进入 ${b} 海里</td><td>${minutes(s.entryMinutes?.[b])}</td></tr>`).join('')
-          + `<tr><td>有效历史</td><td>${format(s.observedMinutes, ' 分钟')} · ${format(s.samples, ' 点')}</td></tr></table>`
-          + `<ul>${(s.reasons || []).map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>`
+          + `<tr><td>有效历史</td><td>${format(s.observedMinutes, ' 分钟')} · ${format(s.samples, ' 点')}</td></tr>`
+          + `<tr><td>邻船</td><td>${format(s.neighborCount, ' 艘')}</td></tr></table>`
+          + `<ul>${(s.reasons || []).map(r => `<li>${escapeHtml(r)}</li>`).join('')}</ul>${neighbors}`
           + `<div class="security-note">${(s.limitations || []).map(escapeHtml).join('；')}</div>`
-          + `<div class="security-note">匀速航迹预测最长 ${format(s.predictionMinutes, ' 分钟')} · 评分反映关注优先级</div></div>`;
+          + `<div class="security-note">匀速航迹预测最长 ${format(s.predictionMinutes, ' 分钟')} · 威胁度反映关注优先级，非敌意认定</div></div>`;
       }
       // 船型后面的补充说明：HiFleet 来源显示其细分船型，AIS 来源显示船型编码。
       function typeDetail(v) {
@@ -1093,7 +1100,7 @@
           } else if (value.vessel.security && Date.now() / 1000 - value.vessel.security.evaluatedAt > 90) {
             // 后端失联时，不让旧安防等级持续表现为实时结论。
             const v = value.vessel;
-            v.security = { level: 'unknown', label: '待评估', score: null, confidence: '低',
+            v.security = { level: 'unknown', label: '待评估', score: null, priority: null, confidence: '低',
               dataAgeSeconds: Math.round((Date.now() - value.time) / 1000),
               reasons: ['安防评估超过 90 秒未更新，请检查数据连接'],
               limitations: ['实时评估中断'], evaluatedAt: v.security.evaluatedAt };

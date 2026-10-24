@@ -89,6 +89,10 @@ HIFLEET_TYPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("帆船", ("sailboat", "sailing", "帆船")),
     ("高速船", ("high speed", "wing-in-ground", "hsc", "高速", "地效翼")),
     ("军舰", ("naval", "military", "navy", "warship", "军")),
+    # 执法/公务船、科考/调查船从服务船中拆出，威胁度模型对它们单独计分；放在捕捞船前，渔政船归执法。
+    ("执法/公务船", ("law enforcement", "coast guard", "coastguard", "patrol", "official",
+                   "government", "执法", "海警", "海监", "渔政", "公务")),
+    ("科考/调查船", ("research", "survey", "科考", "科研", "调查", "测量")),
     ("搜救船", ("rescue", "搜救")),
     ("捕捞船", ("fish", "渔", "鱼")),
     ("拖船", ("tug", "towing", "pusher", "拖")),
@@ -97,8 +101,8 @@ HIFLEET_TYPE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("游艇", ("pleasure", "yacht", "游艇")),
     ("货船", ("cargo", "carrier", "container", "ro_ro", "bulk", "reefer", "semisubmersible",
               "货", "集装箱", "滚装", "半潜")),
-    ("服务船", ("service", "offshore", "supply", "law", "anti-pollution", "medical", "research",
-                "服务", "工程", "供应", "执法", "防污染")),
+    ("服务船", ("service", "offshore", "supply", "anti-pollution", "medical",
+                "服务", "工程", "供应", "防污染")),
     ("其他船舶", ("other", "其他")),
 )
 UNKNOWN_TYPE_NAMES = {"", "unknown", "未知", "未知类型", "未知类型船舶", "-"}
@@ -218,6 +222,11 @@ class ShipInfoStore:
                 # 旧版缓存没有船旗，按 MID 补上，下次落盘时写回。
                 if "flag" not in entry:
                     entry["flag"] = flag_info(mmsi)
+                    self.dirty = True
+                # 船型规则调整后（如拆出执法/公务船），按缓存里的 HiFleet 原始船型重新归类。
+                label = hifleet_category(entry.get("hifleetSubtype"), entry.get("hifleetType"))
+                if entry.get("status") == "ok" and label and label != entry.get("vesselType"):
+                    entry["vesselType"] = label
                     self.dirty = True
                 self.ships[mmsi] = entry
         logger.info("Loaded %d HiFleet ship records from %s", len(self.ships), self.path)
