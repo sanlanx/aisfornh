@@ -23,6 +23,20 @@ AISStream: your_aisstream_token
 
 也可以用 `OPENWATERS_API_KEY` 和 `AISSTREAM_API_KEY` 环境变量覆盖配置。`OPENWATERS_APIKEY_FILE` 可指定配置文件（旧的 `AISSTREAM_APIKEY_FILE` 仍兼容）。`/healthz` 可查看连接状态和已缓存船数，不会返回 Token。
 
+## 写入 MySQL
+
+船舶档案和轨迹点可以写进 MySQL，表结构见 [schema.sql](schema.sql)（`mysql -u root -p < schema.sql` 建表）。在项目目录放一个 `mysql.yaml`（已加入 `.gitignore`）：
+
+```yaml
+host: 127.0.0.1
+port: 3306
+user: root
+password: your_password
+database: aisfornh
+```
+
+也可以用 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE` 环境变量。没有配置密码时不写库，地图照常运行。写库逻辑在 [storage.py](storage.py)：数据先进内存缓冲，每 5 秒批量写一次（`DB_FLUSH_SECONDS`）；同一艘船的轨迹点至少间隔 30 秒才存一个（`DB_POSITION_INTERVAL`，设为 0 则全存）。数据库连不上时只记日志并重试。所有时间都按 UTC 存。
+
 ## 代码处理流程
 
 整个应用分为后端中转和浏览器显示两部分：

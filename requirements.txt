@@ -7,3 +7,4 @@ scipy==1.16.2
 scikit-image==0.25.2
 shapely==2.1.2
 pyproj==3.7.2
+aiomysql>=0.2,<0.3

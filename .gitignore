@@ -12,3 +12,5 @@ _diag_*.py
 hifleet/tiles_cache/
 # HiFleet 按 MMSI 查到的船舶档案（运行期生成，删掉会重新爬取）。
 hifleet/ship_info_cache.json
+# MySQL 连接参数（含密码）。
+mysql.yaml

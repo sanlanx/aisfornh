@@ -23,6 +23,7 @@ from hifleet import hifleet_tiles
 from hifleet.flags import flag_info
 from hifleet.hifleet_info import ShipInfoStore, valid_imo
 from hifleet.security import SecurityModel
+import storage
 
 
 # 项目根目录。网页文件和默认的 apikey.yaml 都放在这里。
@@ -575,6 +576,8 @@ def prune_source_vessels(app: web.Application, now: float) -> None:
         if not any(mmsi in records for records in app["source_vessels"].values()):
             del app["vessels"][mmsi]
             app["security_model"].forget(mmsi)
+            if app.get("storage") is not None:
+                app["storage"].forget(mmsi)
     # 全局船型缓存单独按更长的 TTL 过期，船舶位置清掉后船型仍短期保留。
     type_cutoff = now - VESSEL_TYPE_TTL
     for mmsi in [
@@ -612,7 +615,7 @@ async def accept_position(app: web.Application, vessel: dict[str, Any], source: 
     app["source_vessels"][source][mmsi] = vessel
     merged = merge_source_vessels(app, mmsi)
     if merged is not None:
-        app["vessels"][mmsi] = merged
+        publish_vessel(app, merged)
         await broadcast(app, {"type": "position", "vessel": merged})
 
 
@@ -641,7 +644,7 @@ async def accept_static(app: web.Application, static: dict[str, Any], source: st
             current.update(type_fields)
     merged = merge_source_vessels(app, mmsi)
     if merged is not None:
-        app["vessels"][mmsi] = merged
+        publish_vessel(app, merged)
         await broadcast(app, {"type": "position", "vessel": merged})
 
 
@@ -669,6 +672,14 @@ def app_status(
             "sources": dict(app["source_status"]),
         }
     )
+
+
+def publish_vessel(app: web.Application, merged: dict[str, Any]) -> None:
+    """更新内存里的最新船位，并交给写库模块（未配置数据库时跳过）。"""
+
+    app["vessels"][merged["mmsi"]] = merged
+    if app.get("storage") is not None:
+        app["storage"].add(merged, app["ship_info"].get(merged["mmsi"]))
 
 
 async def broadcast(app: web.Application, message: dict[str, Any]) -> None:
@@ -884,7 +895,7 @@ async def on_hifleet_update(app: web.Application, mmsi: int, entry: dict[str, An
         return
     merged = merge_source_vessels(app, mmsi)
     if merged is not None:
-        app["vessels"][mmsi] = merged
+        publish_vessel(app, merged)
         await broadcast(app, {"type": "position", "vessel": merged})
 
 
@@ -910,6 +921,13 @@ async def on_startup(app: web.Application) -> None:
         app["ship_info"].run(lambda mmsi, entry: on_hifleet_update(app, mmsi, entry))
     )
     app["security_task"] = asyncio.create_task(security_refresh_loop(app))
+    # 配置了 MySQL（mysql.yaml 或 MYSQL_* 环境变量）才写库，见 storage.py。
+    db_config = storage.load_config()
+    if db_config is None:
+        logger.info("MySQL not configured; vessels are not saved to the database")
+    else:
+        app["storage"] = storage.VesselStorage(db_config)
+        await app["storage"].start()
     app_status(app, "starting")
 
 
@@ -926,8 +944,10 @@ async def on_cleanup(app: web.Application) -> None:
     for task in tasks:
         with contextlib.suppress(asyncio.CancelledError):
             await task
-    # 退出前把最新的船型缓存落盘。
+    # 退出前把最新的船型缓存落盘，把写库缓冲里剩下的数据写掉。
     save_vessel_type_cache(app)
+    if app.get("storage") is not None:
+        await app["storage"].close()
 
 
 def create_app() -> web.Application:
