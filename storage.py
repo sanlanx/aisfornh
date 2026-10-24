@@ -19,7 +19,7 @@ import os
 import re
 import time
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +66,17 @@ FROM vessel_position
 WHERE mmsi = %s AND reported_at >= %s
 ORDER BY reported_at
 LIMIT %s
+"""
+# 库里最新的报文时间（走 idx_reported_at）。上限是当前时间往后 5 分钟，排除时钟错乱的报文。
+SELECT_NEWEST = "SELECT MAX(reported_at) FROM vessel_position WHERE reported_at <= %s"
+# 报文时间不早于 %s 的船，各取最后一个点。
+SELECT_LATEST = """
+SELECT p.mmsi, p.reported_at, p.received_at, p.latitude, p.longitude,
+       p.sog, p.cog, p.heading, p.nav_status
+FROM vessel_position p
+JOIN (SELECT mmsi, MAX(reported_at) AS t FROM vessel_position
+      WHERE reported_at >= %s GROUP BY mmsi) last
+  ON p.mmsi = last.mmsi AND p.reported_at = last.t
 """
 # 一次最多返回这么多轨迹点，按 30 秒抽稀约 3 天。
 MAX_TRACK_POINTS = 10_000
@@ -204,7 +215,7 @@ class VesselStorage:
     async def _get_pool(self) -> aiomysql.Pool:
         if self.pool is None:
             self.pool = await aiomysql.create_pool(
-                minsize=1, maxsize=3, autocommit=False, charset="utf8mb4",
+                minsize=1, maxsize=3, autocommit=False, charset="utf8mb4", connect_timeout=5,
                 # 让 updated_at 的 CURRENT_TIMESTAMP 也按 UTC 填，和其他时间列一致。
                 init_command="SET time_zone = '+00:00'", **self.config
             )
@@ -244,6 +255,37 @@ class VesselStorage:
             for row in pending
         )
         return points
+
+    async def latest_positions(self, window_seconds: float) -> list[dict[str, Any]]:
+        """取库里最后一批船位：最新报文时间往前 window_seconds 秒内出现过的船，每艘一个最新点。
+
+        返回的字典和 server.normalize_position 的字段一致（不含船名、船型）。
+        """
+
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(SELECT_NEWEST, (utc_from_epoch(time.time() + 300),))
+                (newest,) = await cur.fetchone()
+                rows = []
+                if newest is not None:
+                    since = newest - timedelta(seconds=window_seconds)
+                    await cur.execute(SELECT_LATEST, (since,))
+                    rows = await cur.fetchall()
+            await conn.commit()
+        return [
+            {
+                "mmsi": mmsi,
+                "latitude": float(lat), "longitude": float(lon),
+                "sog": float(sog) if sog is not None else None,
+                "cog": float(cog) if cog is not None else None,
+                "heading": heading,
+                "navStatus": nav_status,
+                "timestamp": reported.strftime("%Y-%m-%d %H:%M:%S +0000 UTC"),
+                "receivedAt": received.replace(tzinfo=timezone.utc).timestamp(),
+            }
+            for mmsi, reported, received, lat, lon, sog, cog, heading, nav_status in rows
+        ]
 
     async def _run(self) -> None:
         while True:

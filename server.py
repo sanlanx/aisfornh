@@ -558,10 +558,15 @@ def save_vessel_type_cache(app: web.Application, path: Path = VESSEL_TYPE_CACHE_
 def prune_source_vessels(app: web.Application, now: float) -> None:
     """清理两个数据源各自的过期位置，并同步删除合并缓存。"""
 
+    # 上游 API 全部断开时不清理船位，地图保留最后一次收到的数据。重新连上后，
+    # 断线前的船从重连时刻起算 STALE_AFTER_SECONDS，避免一连上就整片消失。
+    live_since = app["status"].get("liveSince")
     for source_records in app["source_vessels"].values():
+        if live_since is None:
+            break
         expired = [
             mmsi for mmsi, vessel in source_records.items()
-            if now - vessel.get("receivedAt", now) > STALE_AFTER_SECONDS
+            if now - max(vessel.get("receivedAt", now), live_since) > STALE_AFTER_SECONDS
         ]
         for mmsi in expired:
             del source_records[mmsi]
@@ -600,6 +605,8 @@ async def accept_position(app: web.Application, vessel: dict[str, Any], source: 
     vessel = dict(vessel)
     vessel["dataSource"] = source
     mmsi = vessel["mmsi"]
+    # 收到实时位置后，启动时从数据库恢复的旧船位就不再需要。
+    app["source_vessels"]["database"].pop(mmsi, None)
     # 扩展 Class B 位置报文自身可能带船型，先记入全局缓存。
     remember_vessel_type(app, vessel)
     # 用任意数据源的静态报文补充船型（AIS 编码优先），不再局限于本数据源。
@@ -664,9 +671,15 @@ def app_status(
         aggregate_state = "connecting"
     else:
         aggregate_state = state
+    # 任一上游连上的时刻；全部断开时为空。用于断线期间暂停清理过期船位。
+    if aggregate_state != "connected":
+        live_since = None
+    else:
+        live_since = app["status"].get("liveSince") or time.time()
     app["status"].update(
         {
             "state": aggregate_state,
+            "liveSince": live_since,
             "detail": detail,
             "updatedAt": time.time(),
             "sources": dict(app["source_status"]),
@@ -907,6 +920,35 @@ async def browser_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+async def restore_from_database(app: web.Application) -> None:
+    """启动时从 MySQL 恢复最后一批船位，上游 API 连不上时地图上也有船。
+
+    取库里最新报文时间往前 STALE_AFTER_SECONDS 内出现过的船，每艘取最后一个点。
+    船名、船型、船旗按 MMSI 从 HiFleet 档案和船型缓存补上。
+    """
+
+    try:
+        records = await app["storage"].latest_positions(STALE_AFTER_SECONDS)
+    except Exception as exc:  # 数据库连不上不影响启动
+        logger.warning("Failed to restore vessels from MySQL: %s", exc)
+        return
+    for vessel in records:
+        info = app["ship_info"].get(vessel["mmsi"]) or {}
+        vessel.update(
+            name=info.get("name") or "Unknown vessel",
+            vesselTypeCode=None, vesselType="未知类型", vesselTypeSource="unknown",
+            dataSource="database",
+        )
+        app["source_vessels"]["database"][vessel["mmsi"]] = vessel
+        merged = merge_source_vessels(app, vessel["mmsi"])
+        if merged is not None:
+            # 不经过 publish_vessel：这些点本来就在库里，不用再写一遍。
+            app["vessels"][vessel["mmsi"]] = merged
+    newest = max((v["receivedAt"] for v in records), default=None)
+    app["status"]["restored"] = {"count": len(records), "newestAt": newest}
+    logger.info("Restored %d vessels from MySQL", len(records))
+
+
 async def on_hifleet_update(app: web.Application, mmsi: int, entry: dict[str, Any]) -> None:
     """HiFleet 查到一个 MMSI 后，立刻刷新地图上这条船的船型。"""
 
@@ -946,6 +988,7 @@ async def on_startup(app: web.Application) -> None:
         logger.info("MySQL not configured; vessels are not saved to the database")
     else:
         app["storage"] = storage.VesselStorage(db_config)
+        await restore_from_database(app)
         await app["storage"].start()
     app_status(app, "starting")
 
@@ -982,7 +1025,8 @@ def create_app() -> web.Application:
     # MMSI → IMO/呼号/目的港（来自 type 5 静态报文），以及按 MMSI 缓存的 HiFleet 档案。
     app["vessel_ids"] = load_vessel_ids()
     app["ship_info"] = ShipInfoStore()
-    app["source_vessels"] = {"openwaters": {}, "aisstream": {}}
+    # database：启动时从 MySQL 恢复的最后船位，收到该船实时位置后移除。
+    app["source_vessels"] = {"openwaters": {}, "aisstream": {}, "database": {}}
     app["source_static"] = {"openwaters": {}, "aisstream": {}}
     app["source_status"] = {}
     app["status"] = {}

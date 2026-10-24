@@ -595,7 +595,7 @@
         return TYPE_COLORS[type] || TYPE_COLORS['未知类型'];
       }
       function dataSourceNames(v) {
-        const names = { openwaters: 'Open Waters', aisstream: 'AISStream' };
+        const names = { openwaters: 'Open Waters', aisstream: 'AISStream', database: '数据库（上次数据）' };
         return (v && Array.isArray(v.dataSources) ? v.dataSources : [])
           .map(source => names[source] || source).join('、') || '—';
       }
@@ -1007,13 +1007,22 @@
       }
 
       // 更新顶部连接状态指示灯和文字。
+      // 上游实时数据连上的时刻（毫秒）；断开时为 null，此时不清理过期船，保留最后一次的数据。
+      let liveSince = null;
       function setStatus(status) {
         const state = status && status.state || 'unknown';
+        liveSince = state === 'connected' && status.liveSince ? status.liveSince * 1000 : null;
         const sources = status && status.sources || {};
         const sourceNames = { openwaters: 'Open Waters', aisstream: 'AISStream' };
         const sourceSummary = Object.entries(sources).map(([source, value]) => `${sourceNames[source] || source} ${value.state}`).join(' · ');
         statusDot.className = `dot ${state === 'connected' ? 'connected' : state === 'error' ? 'error' : ''}`;
         statusText.textContent = sourceSummary || (state === 'connected' ? '数据源已连接' : state === 'reconnecting' ? '连接中断，正在重连…' : state === 'connecting' ? '正在连接数据源…' : state);
+        if (!liveSince) {
+          const restored = status && status.restored;
+          statusText.textContent += restored && restored.count
+            ? ` · 离线，显示数据库中最后的 ${restored.count} 艘船（${new Date(restored.newestAt * 1000).toLocaleString('zh-CN', { hour12: false })}）`
+            : ' · 离线，显示最后收到的数据';
+        }
       }
 
       // 浏览器只连接本地后端；后端负责连接两个 AIS 数据源并隐藏 Token。
@@ -1078,7 +1087,8 @@
       setInterval(() => {
         const cutoff = Date.now() - staleAfterSeconds * 1000;
         for (const [key, value] of lastSeen) {
-          if (value.time < cutoff) {
+          // 断线期间不移除；重连后断线前的船从重连时刻起算，和后端一致。
+          if (liveSince && Math.max(value.time, liveSince) < cutoff) {
             removeVessel(key);
           } else if (value.vessel.security && Date.now() / 1000 - value.vessel.security.evaluatedAt > 90) {
             // 后端失联时，不让旧安防等级持续表现为实时结论。
