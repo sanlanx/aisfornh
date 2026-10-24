@@ -33,8 +33,10 @@ aisfornh/
 ├── schema.sql                MySQL 建库建表语句
 ├── security_model.yaml       安防威胁度模型的全部可调参数（带编号注释）
 ├── coastline.geojson         南海诸岛岛礁轮廓（hifleet/coastline.py 生成）
-├── zones.geojson             所有岛礁融合后的 12 / 24 / 200 海里分层（hifleet/zones.py 生成）
+├── zones.geojson             所有岛礁融合后的 12 / 24 / 200 海里分层，在他国 24 海里处收住（hifleet/zones.py 生成）
 ├── island_zones.geojson      每个岛礁单独的 12 / 24 海里范围（hifleet/zones.py 生成）
+├── foreign_coastline.geojson 南海周边他国陆地轮廓，来自 Natural Earth 1:10m（hifleet/foreign_coast.py 生成）
+├── foreign_zones.geojson     他国 200 海里范围，地图上半透明白色显示（hifleet/zones.py 生成）
 ├── requirements.txt          Python 依赖
 ├── todo.txt                  待办和需求记录
 ├── hifleet/
@@ -45,7 +47,8 @@ aisfornh/
 │   ├── tile_clean.py         擦掉瓦片里南海诸岛的红色岛礁虚线，生成 street-zh-clean 图层
 │   ├── coastline.py          从 HiFleet 瓦片勾勒岛礁轮廓，输出 coastline.geojson
 │   ├── regions.py            南海四个群岛的范围框，coastline.py 和 tile_clean.py 共用
-│   ├── zones.py              由岛礁轮廓外扩生成 zones.geojson 和 island_zones.geojson
+│   ├── foreign_coast.py      下载 Natural Earth 国家边界，提取他国陆地，输出 foreign_coastline.geojson
+│   ├── zones.py              由岛礁轮廓和他国陆地外扩生成 zones / island_zones / foreign_zones.geojson
 │   ├── security.py           岛礁安防威胁度模型：态势 × 身份、邻船、硬规则和告警状态
 │   └── flags.py              按 MMSI 前三位 MID 推断船旗国和船旗类型
 └── tests/
@@ -60,7 +63,9 @@ aisfornh/
 - `hifleet/ship_info_cache.json`：HiFleet 船舶档案缓存，删掉会重新查询；
 - `hifleet/tiles_cache/`：瓦片缓存，`street-zh` 中文底图、`street-zh-clean` 去掉红色虚线后的中文底图、`sat-zh` 卫星图。
 
-数据文件的生成顺序：`hifleet_tiles.py download` 下载瓦片 → `coastline.py` 生成 `coastline.geojson` → `zones.py` 生成两个分层文件。`server.py` 运行时只读取这三个 GeoJSON，不需要重新生成。
+数据文件的生成顺序：`hifleet_tiles.py download` 下载瓦片 → `coastline.py` 生成 `coastline.geojson` → `foreign_coast.py` 生成 `foreign_coastline.geojson`（只需一次）→ `zones.py` 生成三个分层文件（约 30 秒）。`server.py` 运行时只读取这些 GeoJSON，不需要重新生成。
+
+我方 24 / 200 海里层遇到他国陆地外扩 24 海里的范围就收住，不再向外；被它隔开、不连着我方岛礁的另一侧海域也去掉。12 海里层不让。他国 200 海里范围单独用半透明白色画在分层下面，和绿色重叠的部分就是双方 200 海里重叠区。“24–200 海里”预警只统计绿色区域内的船，其余归入“分层外”。他国范围按 Natural Earth 陆地轮廓直接外扩，不是各国主张的领海基线。
 
 ## 写入 MySQL
 
@@ -302,7 +307,7 @@ python hifleet/flags.py 412320512 574001230
 |---|---|---|---|---|---|---|
 | P | 1.0 | 0.85 | 0.55 | 0.25 | 0.05 | 0 |
 
-最近距离指到 `coastline.geojson` 轮廓面的距离，轮廓内部为 0。“最近轮廓方位”β 指船指向轮廓上最近点的方位，不是指向岛礁中心。
+最近距离指到 `coastline.geojson` 轮廓面的距离，轮廓内部为 0。不在我方分层里的船（200 海里外，或在他国 24 海里收住线外）P 为 0，逗留、反复机动、漂航、AIS 静默这些按距离判断的行为也不计分；进入 12 / 24 海里的时间按收住后的分层计算。“最近轮廓方位”β 指船指向轮廓上最近点的方位，不是指向岛礁中心。
 
 ### 4. 运动因子 A（航速、航向）
 

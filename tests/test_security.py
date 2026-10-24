@@ -92,6 +92,25 @@ class SecurityTests(unittest.TestCase):
         far = self.model.evaluate(self.vessel(230, speed=0, mmsi=CN + 2), now=1000)
         self.assertEqual(far["factors"]["position"], 0)
 
+    def test_outside_clipped_zones_scores_no_position_or_loiter(self):
+        # 分层在他国 24 海里处收住：200 海里内但不在任何分层里的船，位置因子为 0，逗留也不计分。
+        model = SecurityModel(self.root, CONFIG)
+        east = box(15 * 1852, -50 * 1852, 60 * 1852, 50 * 1852)
+        model.bands = {b: g.difference(east) for b, g in model.bands.items()}
+        model.areas = {b: g.difference(east) for b, g in model.areas.items()}
+        r = model.evaluate(self.vessel(20, speed=0, mmsi=VN), now=1000)
+        self.assertIsNone(r["band"])
+        self.assertAlmostEqual(r["distanceNm"], 20, delta=.1)
+        self.assertEqual(r["factors"]["position"], 0)
+        self.assertIn("不在我方分层", r["reasons"][0])
+        # 同一位置，不收住时按 24 海里内逗留计分；收住后不计。
+        normal = self.track(distance=20, speed=0, mmsi=VN + 1)
+        self.assertGreaterEqual(normal["loiterMinutes"], 10)
+        clipped = self.track(model, distance=20, speed=0, mmsi=VN + 2)
+        self.assertEqual(clipped["loiterMinutes"], 0)
+        self.assertEqual(clipped["factors"]["behavior"], 0)
+        self.assertFalse(any("逗留" in x for x in clipped["rules"]))
+
     def test_close_approach_is_urgent_but_only_attention_for_own_side(self):
         r = self.model.evaluate(self.vessel(5), now=1000)
         self.assertEqual(r["ruleLevel"], "urgent")

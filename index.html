@@ -283,13 +283,14 @@
       overlayLayers['南海岛礁轮廓'] = coastline;
 
       // 12 / 24 / 200 海里分层：由 hifleet/zones.py 从岛礁轮廓外扩生成（按到最近轮廓的距离，非法律界线）。
+      // 24 / 200 海里层在他国 24 海里处收住，所以 200 海里预警只算绿色区域内的船。
       // 放在单独的 pane 里，层级低于岛礁轮廓和船舶，半透明填充。
       // 预警颜色和分层颜色一致；不在任何分层里的船用白色。岛礁轮廓内部（band=0）按 12 海里内处理。
       const WARN_LEVELS = [
         { key: '12', label: '12 海里内', color: '#ef4444' },
         { key: '24', label: '12–24 海里', color: '#f97316' },
         { key: '200', label: '24–200 海里', color: '#22c55e' },
-        { key: 'none', label: '200 海里外', color: '#ffffff' }
+        { key: 'none', label: '分层外（含他国 24 海里内）', color: '#ffffff' }
       ];
       const WARN_BY_KEY = Object.fromEntries(WARN_LEVELS.map(level => [level.key, level]));
       const SECURITY_LEVELS = [
@@ -321,6 +322,18 @@
       function flagName(v) { return v?.flag?.name && v.flag.name !== '未知' ? v.flag.name : '未知'; }
       let ringMode = 'flag';
       let staleAfterSeconds = 600;
+      // 他国 200 海里范围（hifleet/zones.py 生成 foreign_zones.geojson）：半透明白色，画在我方分层下面，
+      // 和绿色重叠的部分显示为偏白的绿色，就是双方 200 海里的重叠区。只用于显示，不参与预警。
+      map.createPane('foreignZonesPane').style.zIndex = 340;  // 瓦片 200 < 他国 340 < 分层 350
+      const foreignZonesLayer = L.geoJSON(null, {
+        pane: 'foreignZonesPane',
+        renderer: L.canvas({ pane: 'foreignZonesPane' }),
+        interactive: false,
+        style: { color: '#ffffff', weight: 1, opacity: 0.7, dashArray: '6 4', fillColor: '#ffffff', fillOpacity: 0.28 }
+      }).addTo(map);
+      fetch('/foreign_zones.geojson', { cache: 'no-cache' }).then(r => r.json()).then(gj => foreignZonesLayer.addData(gj))
+        .catch(err => console.warn('他国 200 海里范围加载失败', err));
+      overlayLayers['他国 200 海里（白色）'] = foreignZonesLayer;
       map.createPane('zonesPane').style.zIndex = 350;  // 瓦片 200 < 分层 350 < 轮廓 400 < 船舶 600
       const zonesLayer = L.geoJSON(null, {
         pane: 'zonesPane',

@@ -4,6 +4,8 @@
 附近的我方船只不降低威胁度，只降低处置优先级。参数全部在 security_model.yaml，编号与 README 对应。
 
 区域来自现有 zones.geojson；距离/航迹在南海区域 AEQD 投影中近似计算。
+分层在他国 24 海里处收住：不在任何分层里的船（200 海里外，或在他国 24 海里内）位置因子为 0，
+逗留、作业、漂航、静默等按距离判断的行为也不计分；到轮廓的实际距离仍照常报告。
 预测为最长 6 小时的匀速航迹，不外推未来机动。所有内部距离单位为米。
 """
 from __future__ import annotations
@@ -99,6 +101,11 @@ def circular_mean(*angles):
 
 def json_load(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def zone_distance(geo):
+    """按分层判断用的距离：不在我方分层里（含他国 24 海里内）时视为无穷远。"""
+    return geo["distanceNm"] if geo["band"] is not None else math.inf
 
 
 def run_minutes(samples, predicate):
@@ -350,12 +357,12 @@ class SecurityModel:
                 samples.clear()
             if not samples or stamp - samples[-1].t >= dc["sampleSeconds"]:
                 last = self.last_seen.get(key)
-                if last is not None and stamp - last > bc["gapMinutes"] * 60 and geo["distanceNm"] <= bc["gapZoneNm"]:
+                if last is not None and stamp - last > bc["gapMinutes"] * 60 and zone_distance(geo) <= bc["gapZoneNm"]:
                     self.gaps[key] = (stamp + bc["gapMemoryMinutes"] * 60, (stamp - last) / 60)
                 if last is None or stamp > last:
                     self.last_seen[key] = stamp
                 kin = self._kinematic(samples, stamp, sog, cog, xy)
-                samples.append(Sample(stamp, sog, cog, heading, geo["distanceNm"], xy[0], xy[1], geo["bearing"], kin))
+                samples.append(Sample(stamp, sog, cog, heading, zone_distance(geo), xy[0], xy[1], geo["bearing"], kin))
         cutoff = now - dc["historyMinutes"] * 60
         while samples and samples[0].t < cutoff:
             samples.popleft()
@@ -479,12 +486,15 @@ class SecurityModel:
             if LEVELS.index(level) > LEVELS.index(floor):
                 floor = level
 
-        # 3. 位置因子 P
+        # 3. 位置因子 P：只在我方分层（地图上的红、橙、绿区）内计分
         d, band = geo["distanceNm"], geo["band"]
+        zd = zone_distance(geo)
         inner = band in (0, 12)
-        position = self._position(d)
+        position = self._position(zd)
+        # 200 海里内却不在分层里：在他国 24 海里内，或在被它隔开的另一侧海域。
+        outside = "位于他国 24 海里收住线外，不在我方分层" if d <= 200 else "位于 200 海里分区外"
         reasons.append({0: "船位位于岛礁轮廓内", 12: "位于 12 海里近域", 24: "位于 12–24 海里重点区域",
-                        200: "位于 24–200 海里监测区域", None: "位于 200 海里分区外"}[band]
+                        200: "位于 24–200 海里监测区域"}.get(band, outside)
                        + (f"，距最近轮廓 {d:.1f} 海里" if d > 0 else ""))
 
         # 4. 运动因子 A：只对区域外的船算进入时间，已在区域内的靠最近会遇判断是否更逼近。
@@ -532,7 +542,7 @@ class SecurityModel:
         turns = sum(1 for a, b in zip(samples, samples[1:])
                     if a.sog is not None and b.sog is not None and min(a.sog, b.sog) >= bc["turnMinSpeedKn"]
                     and a.cog is not None and b.cog is not None and angle_difference(a.cog, b.cog) >= bc["turnDeg"])
-        if turns >= bc["turnCount"] and d <= bc["loiterZoneNm"]:
+        if turns >= bc["turnCount"] and zd <= bc["loiterZoneNm"]:
             items.append((bc["turnScore"], f"观察窗口内出现 {turns} 次大幅转向（≥{bc['turnDeg']:g}°）"))
         working = False
         if vtype in bc["workSpeedKn"]:
@@ -552,7 +562,7 @@ class SecurityModel:
             drift = self._drift(samples, vessel.get("navStatus"), neighbors)
             if drift and drift[0] == "limit":
                 limits.append(drift[1])
-            elif drift and drift[0] == "score" and d <= bc["driftZoneNm"]:
+            elif drift and drift[0] == "score" and zd <= bc["driftZoneNm"]:
                 items.append((bc["driftScore"], drift[1]))
             elif drift:
                 reasons.append(drift[1])

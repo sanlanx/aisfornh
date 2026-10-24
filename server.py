@@ -1040,6 +1040,8 @@ def create_app() -> web.Application:
     app.router.add_get("/zones.geojson", geojson_file("zones.geojson"))
     # 单个岛礁的 12/24 海里范围：有船靠近时前端画出该岛礁的边界线。
     app.router.add_get("/island_zones.geojson", geojson_file("island_zones.geojson"))
+    # 他国 200 海里范围：前端半透明白色显示，和我方分层的重叠即双方 200 海里重叠区。
+    app.router.add_get("/foreign_zones.geojson", geojson_file("foreign_zones.geojson"))
     app.router.add_get("/ws", browser_ws)
     # HiFleet 底图瓦片代理：后端现签 auth_key 并缓存到 hifleet/tiles_cache。
     hifleet_tiles.setup(app)
