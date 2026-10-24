@@ -96,6 +96,8 @@
       .side > .filters { flex-shrink: 1; min-height: 130px; }
       /* 船旗只有 6 类，完整显示；空间不够时压缩船只类型列表。 */
       .side > .flag-panel { flex-shrink: 0; overflow: visible; }
+      /* 船只类型共 16 类，至少显示约 10 行；整列放不下时右侧栏自己滚动。 */
+      .side > .type-panel { min-height: min(310px, 45vh); }
       @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } .side { top: auto; right: 10px; bottom: 52px; width: min(230px, calc(100vw - 20px)); max-height: 55vh; } .warn-list { top: 60px; right: 10px; left: 10px; width: auto; max-height: 40vh; } .vessel-detail { top: 60px; left: 10px; right: 10px; width: auto; max-height: 45vh; } .legend { left: 10px; bottom: 118px; max-width: calc(100vw - 20px); } }
     </style>
   </head>
@@ -121,7 +123,7 @@
         <div class="filters-header"><span id="warn-title" class="filters-title">岛礁距离预警</span></div>
         <div id="warn-summary"></div>
       </section>
-      <aside class="panel filters" aria-label="船只类型筛选">
+      <aside class="panel filters type-panel" aria-label="船只类型筛选">
         <div class="filters-header"><span class="filters-title">船只类型</span><span class="filter-actions"><button id="select-all" type="button">全选</button><button id="select-none" type="button">清空</button></span></div>
         <div id="type-filters"></div>
       </aside>
