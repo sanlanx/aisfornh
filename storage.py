@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import re
+import time
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +58,17 @@ ON DUPLICATE KEY UPDATE
   first_seen_at = LEAST(first_seen_at, VALUES(first_seen_at)),
   last_seen_at  = GREATEST(last_seen_at, VALUES(last_seen_at))
 """
+
+# 按船和时间段查轨迹，走唯一键 uk_point (mmsi, reported_at)。
+SELECT_TRACK = """
+SELECT reported_at, latitude, longitude, sog, cog
+FROM vessel_position
+WHERE mmsi = %s AND reported_at >= %s
+ORDER BY reported_at
+LIMIT %s
+"""
+# 一次最多返回这么多轨迹点，按 30 秒抽稀约 3 天。
+MAX_TRACK_POINTS = 10_000
 
 INSERT_POSITION = """
 INSERT IGNORE INTO vessel_position (mmsi, reported_at, received_at, latitude, longitude,
@@ -189,6 +201,50 @@ class VesselStorage:
 
         self.last_point.pop(mmsi, None)
 
+    async def _get_pool(self) -> aiomysql.Pool:
+        if self.pool is None:
+            self.pool = await aiomysql.create_pool(
+                minsize=1, maxsize=3, autocommit=False, charset="utf8mb4",
+                # 让 updated_at 的 CURRENT_TIMESTAMP 也按 UTC 填，和其他时间列一致。
+                init_command="SET time_zone = '+00:00'", **self.config
+            )
+            logger.info("Connected to MySQL %s:%s/%s",
+                        self.config["host"], self.config["port"], self.config["db"])
+        return self.pool
+
+    async def track(self, mmsi: int, hours: float) -> list[dict[str, Any]]:
+        """读取一艘船最近 hours 小时的轨迹点，按时间升序；时间返回 Unix 秒。"""
+
+        since = utc_from_epoch(time.time() - hours * 3600)
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(SELECT_TRACK, (mmsi, since, MAX_TRACK_POINTS))
+                rows = await cur.fetchall()
+            await conn.commit()  # 结束只读事务，下次查询能看到新写入的点
+        points = [
+            {
+                "time": reported.replace(tzinfo=timezone.utc).timestamp(),
+                "latitude": float(lat), "longitude": float(lon),
+                "sog": float(sog) if sog is not None else None,
+                "cog": float(cog) if cog is not None else None,
+            }
+            for reported, lat, lon, sog, cog in rows
+        ]
+        # 还在缓冲里、没写进库的点也带上，轨迹能接到当前位置。
+        pending = [row for row in self.positions if row[0] == mmsi and row[1] >= since]
+        if points:
+            pending = [row for row in pending if row[1].replace(tzinfo=timezone.utc).timestamp() > points[-1]["time"]]
+        points.extend(
+            {
+                "time": row[1].replace(tzinfo=timezone.utc).timestamp(),
+                "latitude": float(row[3]), "longitude": float(row[4]),
+                "sog": row[5], "cog": row[6],
+            }
+            for row in pending
+        )
+        return points
+
     async def _run(self) -> None:
         while True:
             await asyncio.sleep(FLUSH_SECONDS)
@@ -200,15 +256,8 @@ class VesselStorage:
         vessels, positions = list(self.vessels.values()), self.positions
         self.vessels, self.positions = {}, []
         try:
-            if self.pool is None:
-                self.pool = await aiomysql.create_pool(
-                    minsize=1, maxsize=2, autocommit=False, charset="utf8mb4",
-                    # 让 updated_at 的 CURRENT_TIMESTAMP 也按 UTC 填，和其他时间列一致。
-                    init_command="SET time_zone = '+00:00'", **self.config
-                )
-                logger.info("Connected to MySQL %s:%s/%s",
-                            self.config["host"], self.config["port"], self.config["db"])
-            async with self.pool.acquire() as conn:
+            pool = await self._get_pool()
+            async with pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     if vessels:
                         await cur.executemany(UPSERT_VESSEL, vessels)

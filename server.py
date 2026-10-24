@@ -854,6 +854,25 @@ async def security_model_info(request: web.Request) -> web.Response:
     return web.json_response(request.app["security_model"].metadata())
 
 
+async def vessel_track(request: web.Request) -> web.Response:
+    """从 MySQL 读一艘船最近的轨迹：/api/track/{mmsi}?hours=24，hours 取 1–72。"""
+
+    store = request.app.get("storage")
+    if store is None:
+        return web.json_response({"error": "未配置数据库"}, status=503)
+    mmsi = _integer(request.match_info["mmsi"])
+    if mmsi is None or not 0 < mmsi < 1_000_000_000:
+        return web.json_response({"error": "MMSI 无效"}, status=400)
+    hours = _number(request.query.get("hours")) or 24.0
+    hours = min(max(hours, 1.0), 72.0)
+    try:
+        points = await store.track(mmsi, hours)
+    except Exception as exc:  # 数据库连不上等，前端只显示“轨迹读取失败”
+        logger.warning("Failed to read track for %s: %s", mmsi, exc)
+        return web.json_response({"error": "数据库读取失败"}, status=503)
+    return web.json_response({"mmsi": mmsi, "hours": hours, "points": points})
+
+
 async def security_refresh_loop(app: web.Application) -> None:
     """即使所有上游断线，也更新数据时效、告警状态并清理过期船位。"""
     while True:
@@ -971,6 +990,7 @@ def create_app() -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/api/security/model", security_model_info)
+    app.router.add_get("/api/track/{mmsi}", vessel_track)
     # 岛礁轮廓（hifleet/coastline.py 生成）和 12/24/200 海里分层（hifleet/zones.py 生成）。
     app.router.add_get("/coastline.geojson", geojson_file("coastline.geojson"))
     app.router.add_get("/zones.geojson", geojson_file("zones.geojson"))

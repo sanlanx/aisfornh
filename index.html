@@ -835,6 +835,7 @@
           + `<tr><td>航向</td><td>${format(v.cog, '°')}</td></tr>`
           + `<tr><td>船艏向</td><td>${format(v.heading, '°')}</td></tr>`
           + `<tr><td>AIS 时间</td><td>${format(v.timestamp)}</td></tr>`
+          + `<tr><td>历史轨迹</td><td>${escapeHtml(trackStatus)}</td></tr>`
           + `</table>${securityPopup(v)}</div>`;
       }
       // 船在哪些岛礁的 12 / 24 海里内，例如“南沙群岛轮廓 #12 · 12 海里内”。
@@ -901,7 +902,7 @@
           marker.setLatLng([v.latitude, v.longitude]);
           marker.setIcon(arrowIcon(v));
         }
-        if (key === selectedKey) renderDetail();
+        if (key === selectedKey) { renderDetail(); extendTrack(v); }
       }
 
       // ---------- 左侧船舶详情 ----------
@@ -926,13 +927,68 @@
       }
       function showDetail(key) {
         if (!vessels.has(key)) return;
+        const changed = key !== selectedKey;
         setSelected(key);
         detailEl.hidden = false;
+        if (changed) loadTrack(key);
         renderDetail();
       }
       function closeDetail() {
         setSelected(null);
         detailEl.hidden = true;
+        clearTrack();
+      }
+
+      // ---------- 选中船舶的历史轨迹（后端从 MySQL 读取，/api/track/{mmsi}） ----------
+      const TRACK_HOURS = 24;
+      const trackLayer = L.layerGroup().addTo(map);
+      let trackLine = null, trackRequest = 0, trackStatus = '—';
+      function clearTrack() {
+        trackRequest += 1;  // 让还没返回的请求作废
+        trackLayer.clearLayers();
+        trackLine = null;
+        trackStatus = '—';
+      }
+      function trackTime(seconds) {
+        return new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false });
+      }
+      async function loadTrack(key) {
+        clearTrack();
+        const request = trackRequest;
+        trackStatus = '正在读取…';
+        let message;
+        try {
+          const response = await fetch(`/api/track/${encodeURIComponent(key)}?hours=${TRACK_HOURS}`);
+          const data = await response.json();
+          if (request !== trackRequest) return;
+          if (!response.ok) throw new Error(data.error || response.status);
+          const points = data.points || [];
+          // 库里的点按 30 秒抽稀，最后再接上当前实时位置。
+          const latlngs = points.map(p => [p.latitude, p.longitude]);
+          const v = vessels.get(key);
+          if (v) latlngs.push([v.latitude, v.longitude]);
+          trackLine = L.polyline(latlngs, { color: '#ff3dcd', weight: 2.5, opacity: 0.9, interactive: false }).addTo(trackLayer);
+          points.forEach(p => {
+            L.circleMarker([p.latitude, p.longitude], { radius: 2.5, color: '#ff3dcd', weight: 1, fillOpacity: 1 })
+              .bindTooltip(`${trackTime(p.time)} · ${format(p.sog, ' kn')} · ${format(p.cog, '°')}`)
+              .addTo(trackLayer);
+          });
+          message = points.length
+            ? `近 ${TRACK_HOURS} 小时 ${points.length} 个点，最早 ${trackTime(points[0].time)}`
+            : `近 ${TRACK_HOURS} 小时库里没有轨迹`;
+        } catch (error) {
+          if (request !== trackRequest) return;
+          message = `读取失败：${error.message}`;
+        }
+        trackStatus = message;
+        if (key === selectedKey) renderDetail();
+      }
+      // 选中的船有新位置时，把轨迹末端接到新位置。
+      function extendTrack(v) {
+        if (!trackLine) return;
+        const latlngs = trackLine.getLatLngs();
+        latlngs[latlngs.length - 1] = L.latLng(v.latitude, v.longitude);
+        trackLine.setLatLngs(latlngs);
       }
       document.getElementById('vessel-detail-close').addEventListener('click', closeDetail);
 
