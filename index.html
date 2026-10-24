@@ -68,7 +68,17 @@
       .filter-count { margin-left: auto; color: #7895a8; font-variant-numeric: tabular-nums; }
       /* 船旗类型下面列出该类里船最多的几个国家。 */
       .flag-countries { margin: -2px 0 5px 25px; color: #7895a8; font-size: 11px; line-height: 1.5; }
-      .flag-countries:empty { display: none; }
+      .flag-countries:empty, .flag-countries[hidden] { display: none; }
+      /* 船旗类型一行：勾选框 + 名称 + 船数 + 展开按钮；展开后在下面按国家筛选。 */
+      .flag-row { display: flex; align-items: center; gap: 2px; }
+      .flag-row > .filter-option { flex: 1; min-width: 0; }
+      .flag-toggle, .flag-toggle-spacer { width: 20px; height: 20px; flex: 0 0 auto; }
+      .flag-toggle { border: 0; border-radius: 4px; padding: 0; background: transparent; color: #8caabd; font-size: 10px; cursor: pointer; }
+      .flag-toggle:hover, .flag-toggle:focus-visible { background: rgba(55, 101, 130, .55); color: #e6f2ff; outline: none; }
+      .flag-country-list { margin: 0 22px 5px 18px; padding-left: 7px; border-left: 1px solid rgba(122, 186, 226, .22); max-height: 180px; overflow: auto; scrollbar-width: thin; }
+      .flag-country-list[hidden] { display: none; }
+      .flag-country-list .filter-option { min-height: 22px; font-size: 11px; }
+      .flag-country-list .filter-count { font-size: 11px; }
       /* 点击船舶后，详情显示在地图左侧的面板里（替代 Leaflet 气泡）。 */
       .vessel-detail { position: absolute; z-index: 1001; top: 60px; left: 56px; width: 360px; max-height: calc(100vh - 150px); display: flex; flex-direction: column; }
       .vessel-detail[hidden] { display: none; }
@@ -94,7 +104,7 @@
       .side { overflow-y: auto; scrollbar-width: thin; }
       .side > .panel { flex-shrink: 0; }
       .side > .filters { flex-shrink: 1; min-height: 130px; }
-      /* 船旗只有 6 类，完整显示；空间不够时压缩船只类型列表。 */
+      /* 船旗只有 6 类，完整显示（展开的国家列表自带滚动）；空间不够时压缩船只类型列表。 */
       .side > .flag-panel { flex-shrink: 0; overflow: visible; }
       /* 船只类型共 16 类，至少显示约 10 行；整列放不下时右侧栏自己滚动。 */
       .side > .type-panel { min-height: min(310px, 45vh); }
@@ -303,6 +313,10 @@
       ];
       const FLAG_BY_KEY = Object.fromEntries(FLAG_CATEGORIES.map(c => [c.key, c]));
       const selectedFlags = new Set(FLAG_CATEGORIES.map(c => c.key));
+      // 已勾选的船旗类型里被单独取消的国家（国家代码）。按“排除”记录，新出现的国家默认跟随所属类型显示。
+      const excludedCountries = new Set();
+      function flagCountryKey(v) { return v?.flag?.code || 'unknown'; }
+      function flagVisible(v) { return selectedFlags.has(flagCategory(v).key) && !excludedCountries.has(flagCountryKey(v)); }
       function flagCategory(v) { return FLAG_BY_KEY[v?.flag?.category] || FLAG_BY_KEY.unknown; }
       function flagName(v) { return v?.flag?.name && v.flag.name !== '未知' ? v.flag.name : '未知'; }
       let ringMode = 'flag';
@@ -620,21 +634,46 @@
         vessels.forEach(v => counts.set(vesselType(v), (counts.get(vesselType(v)) || 0) + 1));
         typeCountEls.forEach((element, type) => { element.textContent = counts.get(type) || 0; });
       }
-      // 船旗筛选：每类显示船数，并列出该类里船最多的几个国家。
+      // 船旗筛选：每类显示船数，可展开按国家单独勾选；收起时列出该类里船最多的几个国家。
       const flagFiltersEl = document.getElementById('flag-filters');
       const flagCountEls = new Map();
+      const expandedFlags = new Set();
+      // 中国、未知只有一个国家，不提供展开。
+      const SINGLE_COUNTRY_FLAGS = new Set(['china', 'unknown']);
+      // 当前船位里每个类型下出现过的国家：类型 key → Map(国家代码 → { name, count })。
+      let flagCountries = new Map(FLAG_CATEGORIES.map(c => [c.key, new Map()]));
+      function setCategoryChecked(key, checked) {
+        if (checked) selectedFlags.add(key);
+        else selectedFlags.delete(key);
+        flagCountries.get(key).forEach((_, code) => excludedCountries.delete(code));
+      }
+      function setCountryChecked(key, code, checked) {
+        const codes = [...flagCountries.get(key).keys()];
+        if (checked && !selectedFlags.has(key)) {
+          // 类型原本没勾选：只显示这一个国家。
+          selectedFlags.add(key);
+          codes.forEach(c => { if (c !== code) excludedCountries.add(c); });
+        } else if (checked) {
+          excludedCountries.delete(code);
+        } else {
+          excludedCountries.add(code);
+          // 国家全被取消时等同于取消整个类型。
+          if (codes.every(c => excludedCountries.has(c))) setCategoryChecked(key, false);
+        }
+      }
       function renderFlagFilters() {
         flagFiltersEl.replaceChildren();
         flagCountEls.clear();
         FLAG_CATEGORIES.forEach(category => {
+          const row = document.createElement('div');
+          row.className = 'flag-row';
           const label = document.createElement('label');
           label.className = 'filter-option';
           const checkbox = document.createElement('input');
           checkbox.type = 'checkbox';
-          checkbox.checked = selectedFlags.has(category.key);
           checkbox.addEventListener('change', () => {
-            if (checkbox.checked) selectedFlags.add(category.key);
-            else selectedFlags.delete(category.key);
+            setCategoryChecked(category.key, checkbox.checked);
+            updateFlagCounts();
             applyFilters();
           });
           const swatch = document.createElement('span');
@@ -647,28 +686,93 @@
           count.className = 'filter-count';
           count.textContent = '0';
           label.append(checkbox, swatch, name, count);
+          row.append(label);
           const countries = document.createElement('div');
           countries.className = 'flag-countries';
-          flagFiltersEl.append(label, countries);
-          flagCountEls.set(category.key, { count, countries });
+          const list = document.createElement('div');
+          list.className = 'flag-country-list';
+          list.id = `flag-countries-${category.key}`;
+          list.hidden = true;
+          if (SINGLE_COUNTRY_FLAGS.has(category.key)) {
+            const spacer = document.createElement('span');
+            spacer.className = 'flag-toggle-spacer';
+            row.append(spacer);
+          } else {
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'flag-toggle';
+            toggle.setAttribute('aria-controls', list.id);
+            toggle.setAttribute('aria-label', `按国家筛选${category.label}`);
+            toggle.addEventListener('click', () => {
+              if (expandedFlags.has(category.key)) expandedFlags.delete(category.key);
+              else expandedFlags.add(category.key);
+              updateFlagCounts();
+            });
+            row.append(toggle);
+          }
+          flagFiltersEl.append(row, countries, list);
+          flagCountEls.set(category.key, { checkbox, count, countries, list, toggle: row.querySelector('.flag-toggle'), rows: new Map() });
         });
         updateFlagCounts();
       }
+      // 展开后的国家列表：按船数排序生成，之后只更新勾选和计数、追加新出现的国家，避免点击时列表跳动。
+      function syncCountryList(key, els, names) {
+        if (!els.list.children.length) els.rows.clear();
+        [...names].sort((a, b) => b[1].count - a[1].count || a[1].name.localeCompare(b[1].name, 'zh')).forEach(([code, info]) => {
+          let item = els.rows.get(code);
+          if (!item) {
+            const label = document.createElement('label');
+            label.className = 'filter-option';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.addEventListener('change', () => {
+              setCountryChecked(key, code, checkbox.checked);
+              updateFlagCounts();
+              applyFilters();
+            });
+            const name = document.createElement('span');
+            name.textContent = info.name;
+            const count = document.createElement('span');
+            count.className = 'filter-count';
+            label.append(checkbox, name, count);
+            els.list.append(label);
+            item = { checkbox, count };
+            els.rows.set(code, item);
+          }
+          item.checkbox.checked = selectedFlags.has(key) && !excludedCountries.has(code);
+          item.count.textContent = info.count;
+        });
+        // 船离开后国家可能消失，计数显示 0，保留勾选状态。
+        els.rows.forEach((item, code) => { if (!names.has(code)) item.count.textContent = '0'; });
+      }
       function updateFlagCounts() {
         const totals = new Map(FLAG_CATEGORIES.map(c => [c.key, 0]));
-        const byCountry = new Map(FLAG_CATEGORIES.map(c => [c.key, new Map()]));
+        flagCountries = new Map(FLAG_CATEGORIES.map(c => [c.key, new Map()]));
         vessels.forEach(v => {
-          const key = flagCategory(v).key, country = flagName(v);
+          const key = flagCategory(v).key, code = flagCountryKey(v);
           totals.set(key, totals.get(key) + 1);
-          const names = byCountry.get(key);
-          names.set(country, (names.get(country) || 0) + 1);
+          const names = flagCountries.get(key);
+          if (!names.has(code)) names.set(code, { name: flagName(v), count: 0 });
+          names.get(code).count += 1;
         });
-        flagCountEls.forEach(({ count, countries }, key) => {
-          count.textContent = totals.get(key);
-          const names = byCountry.get(key);
-          // 中国、未知只有一个名字，不重复列出。
-          countries.textContent = key === 'china' || key === 'unknown' ? '' : [...names]
-            .sort((a, b) => b[1] - a[1]).slice(0, 4).map(([n, c]) => `${n} ${c}`).join(' · ')
+        flagCountEls.forEach((els, key) => {
+          const names = flagCountries.get(key);
+          const selected = selectedFlags.has(key);
+          const someExcluded = [...names.keys()].some(code => excludedCountries.has(code));
+          els.checkbox.checked = selected;
+          els.checkbox.indeterminate = selected && someExcluded;
+          els.count.textContent = totals.get(key);
+          const expanded = expandedFlags.has(key);
+          if (els.toggle) {
+            els.toggle.textContent = expanded ? '▾' : '▸';
+            els.toggle.setAttribute('aria-expanded', String(expanded));
+          }
+          els.list.hidden = !expanded;
+          els.countries.hidden = expanded;
+          if (expanded) syncCountryList(key, els, names);
+          else { els.list.replaceChildren(); els.rows.clear(); }
+          els.countries.textContent = SINGLE_COUNTRY_FLAGS.has(key) ? '' : [...names.values()]
+            .sort((a, b) => b.count - a.count).slice(0, 4).map(n => `${n.name} ${n.count}`).join(' · ')
             + (names.size > 4 ? ` 等 ${names.size} 个` : '');
         });
       }
@@ -781,7 +885,7 @@
       }
 
       function syncMarker(key, v) {
-        const visible = selectedTypes.has(vesselType(v)) && selectedFlags.has(flagCategory(v).key);
+        const visible = selectedTypes.has(vesselType(v)) && flagVisible(v);
         const existing = markers.get(key);
         if (!visible) {
           if (existing) { map.removeLayer(existing); markers.delete(key); }
@@ -895,11 +999,13 @@
       renderTypeFilters();
       document.getElementById('flag-select-all').addEventListener('click', () => {
         FLAG_CATEGORIES.forEach(c => selectedFlags.add(c.key));
+        excludedCountries.clear();
         renderFlagFilters();
         applyFilters();
       });
       document.getElementById('flag-select-none').addEventListener('click', () => {
         selectedFlags.clear();
+        excludedCountries.clear();
         renderFlagFilters();
         applyFilters();
       });
