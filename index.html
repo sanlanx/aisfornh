@@ -102,7 +102,7 @@
   <body>
     <!-- 左上角显示地图标题，右上角显示后端与 Open Waters AIS 的连接状态。 -->
     <header>
-      <!-- <div class="title"><h1>南海 AIS 实时船位</h1><div class="subtitle">北纬 3°–23° · 东经 99°–119° · 数据源 Open Waters AIS</div></div> -->
+      <!-- <div class="title"><h1>南海 AIS 实时船位</h1><div class="subtitle">北纬 3°–23° · 东经 102°–122° · 数据源 Open Waters AIS</div></div> -->
       <div class="status"><span id="status-dot" class="dot"></span><span id="status-text">正在连接 Open Waters…</span><strong id="vessel-count">0 艘</strong></div>
     </header>
     <!-- Leaflet 会把地图和船舶箭头渲染到这个容器中。 -->
@@ -155,12 +155,12 @@
       // （18 以上是把原生瓦片放大，继续放大只会更糊，没有更多细节）。
       const map = L.map('map', { preferCanvas: true, minZoom: 3, maxZoom: 20, maxBoundsViscosity: 0.8 });
       // Leaflet 的坐标顺序是 [纬度, 经度]，这里直接对应南海范围。
-      const southChinaBounds = [[3, 99], [23, 119]];
+      const southChinaBounds = [[3, 102], [23, 122]];  // 与 server.py 的订阅范围一致
       // 首次打开时完整显示用户要求的范围，并限制地图不要拖得太远。
       // 初始视图定位到南海中部岛礁密集区（西沙+南沙+黄岩岛），缩放到 6 级，
       // 这样开图就能看清 12 / 24 海里分层圆环；想看全南海船舶再缩小即可。
       map.setView([13, 113.5], 6);
-      map.setMaxBounds([[1, 97], [25, 124]]);
+      map.setMaxBounds([[1, 100], [25, 127]]);
       // Esri 的 server.arcgisonline.com 瓦片都经 server.py 的 /esri/ 转发：浏览器走系统代理时
       // Akamai 会对代理出口返回 403，图层全空只剩深蓝背景。路径里仍是 Esri 的 {z}/{y}/{x} 顺序。
       // Esri 标准 World Imagery：实测在南海礁盘上有真影像到 ~18 级，
@@ -256,10 +256,15 @@
       // 南海岛礁轮廓：由 hifleet/coastline.py 从 HiFleet 底图提取。
       // kind=coast 是白色陆地的陆海分界，kind=reef 是红色虚线圈出的岛礁群（只取最外层闭合图形）。
       // 用 SVG 渲染器单独绘制，避免和船舶 canvas 图层抢点击。
+      // 有船进入 12 / 24 海里的岛礁轮廓改成红色；coastlineLayers 按轮廓编号（从 1 起）索引。
+      const COAST_STYLE = { color: '#1e40ff', weight: 1.5, fill: false };
+      const COAST_ALERT_STYLE = { color: '#ff1f1f', weight: 2.5, fill: false };
+      const coastlineLayers = [];
       const coastline = L.geoJSON(null, {
         renderer: L.svg(),
         interactive: false,
-        style: { color: '#1e40ff', weight: 1.5, fill: false }
+        style: COAST_STYLE,
+        onEachFeature: (_, layer) => { coastlineLayers.push(layer); }
       }).addTo(map);
       fetch('/coastline.geojson', { cache: 'no-cache' }).then(r => r.json()).then(gj => coastline.addData(gj))
         .catch(err => console.warn('岛礁轮廓加载失败', err));
@@ -356,6 +361,58 @@
           .sort((a, b) => a[0] - b[0]);
         refreshWarnings();
       }).catch(err => console.warn('海里分层加载失败', err));
+
+      // 单个岛礁的 12 / 24 海里范围（hifleet/zones.py 生成 island_zones.geojson）。
+      // 地图平时只画上面融合后的分层；有船进入某个岛礁的 12 / 24 海里时，
+      // 把这个岛礁的轮廓标红，并画出它自己的 12、24 海里边界线。
+      map.createPane('islandAlertPane').style.zIndex = 380;  // 分层 350 < 单岛边界 380 < 轮廓 400
+      const islandAlertRenderer = L.svg({ pane: 'islandAlertPane' });
+      const ISLAND_LINE_STYLE = {
+        12: { color: '#ef4444', weight: 2, opacity: 0.95, fill: false },
+        24: { color: '#f97316', weight: 2, opacity: 0.95, dashArray: '8 6', fill: false }
+      };
+      let islandZones = null;          // [{ target, group, polys: {12, 24}, geometry: {12, 24} }]
+      const vesselIslands = new Map(); // MMSI → [{ target, band }]，船所在的单岛范围
+      const islandAlertLayers = new Map(); // 轮廓编号 → 该岛礁 12/24 海里边界线图层
+      function islandsOf(v) {
+        if (!islandZones) return [];
+        const x = Number(v.longitude), y = Number(v.latitude), hits = [];
+        for (const island of islandZones) {
+          if (inPolygons(island.polys[12], x, y)) hits.push({ target: island.target, band: 12 });
+          else if (inPolygons(island.polys[24], x, y)) hits.push({ target: island.target, band: 24 });
+        }
+        return hits;
+      }
+      fetch('/island_zones.geojson', { cache: 'no-cache' }).then(r => r.json()).then(gj => {
+        const byTarget = new Map();
+        gj.features.forEach(f => {
+          const { target, group, band } = f.properties;
+          if (!byTarget.has(target)) byTarget.set(target, { target, group, polys: {}, geometry: {} });
+          byTarget.get(target).polys[band] = preparePolygons(f.geometry);
+          byTarget.get(target).geometry[band] = f.geometry;
+        });
+        islandZones = [...byTarget.values()].filter(i => i.polys[12] && i.polys[24]);
+        vessels.forEach((v, key) => vesselIslands.set(key, islandsOf(v)));
+        renderWarnings();
+      }).catch(err => console.warn('单岛分层加载失败', err));
+      // 只算地图上显示的船（受船型、船旗筛选影响），和预警统计一致。
+      function updateIslandAlerts() {
+        const alerted = new Set();
+        markers.forEach((_, key) => (vesselIslands.get(key) || []).forEach(hit => alerted.add(hit.target)));
+        coastlineLayers.forEach((layer, i) => layer.setStyle(alerted.has(i + 1) ? COAST_ALERT_STYLE : COAST_STYLE));
+        islandAlertLayers.forEach((layer, target) => {
+          if (!alerted.has(target)) { map.removeLayer(layer); islandAlertLayers.delete(target); }
+        });
+        alerted.forEach(target => {
+          if (islandAlertLayers.has(target) || !islandZones) return;
+          const island = islandZones.find(i => i.target === target);
+          if (!island) return;
+          const layer = L.layerGroup([24, 12].map(band => L.geoJSON(island.geometry[band], {
+            pane: 'islandAlertPane', renderer: islandAlertRenderer, interactive: false, style: ISLAND_LINE_STYLE[band]
+          }))).addTo(map);
+          islandAlertLayers.set(target, layer);
+        });
+      }
       L.control.layers(baseLayers, overlayLayers, { position: 'bottomleft', collapsed: true }).addTo(map);
 
       const markers = new Map();
@@ -429,6 +486,7 @@
           row.setAttribute('aria-expanded', String(openWarnLevel === key));
         });
         if (openWarnLevel) renderWarnList(groups.get(openWarnLevel));
+        updateIslandAlerts();
       }
       // 船位更新很频繁，统计和列表最多每 0.5 秒重绘一次。
       function scheduleWarnRender() {
@@ -484,6 +542,7 @@
       function refreshWarnings() {
         vessels.forEach((v, key) => {
           warnLevels.set(key, warnLevelOf(v));
+          vesselIslands.set(key, islandsOf(v));
           syncMarker(key, v);
         });
         renderWarnings();
@@ -665,11 +724,21 @@
           + `<tr><td>数据来源</td><td>${escapeHtml(dataSourceNames(v))}</td></tr>`
           + `<tr><td>位置</td><td>${Number(v.latitude).toFixed(5)}, ${Number(v.longitude).toFixed(5)}</td></tr>`
           + `<tr><td>距离分区</td><td>${WARN_BY_KEY[warnLevels.get(String(v.mmsi)) || 'none'].label}</td></tr>`
+          + `<tr><td>进入岛礁</td><td>${islandHits(v)}</td></tr>`
           + `<tr><td>航速</td><td>${format(v.sog, ' kn')}</td></tr>`
           + `<tr><td>航向</td><td>${format(v.cog, '°')}</td></tr>`
           + `<tr><td>船艏向</td><td>${format(v.heading, '°')}</td></tr>`
           + `<tr><td>AIS 时间</td><td>${format(v.timestamp)}</td></tr>`
           + `</table>${securityPopup(v)}</div>`;
+      }
+      // 船在哪些岛礁的 12 / 24 海里内，例如“南沙群岛轮廓 #12 · 12 海里内”。
+      function islandHits(v) {
+        const hits = vesselIslands.get(String(v.mmsi)) || [];
+        if (!hits.length) return '—';
+        const groups = new Map((islandZones || []).map(i => [i.target, i.group]));
+        return hits.slice().sort((a, b) => a.band - b.band || a.target - b.target)
+          .map(h => `${escapeHtml(groups.get(h.target) || '岛礁')}轮廓 #${h.target} · ${h.band === 12 ? '12 海里内' : '12–24 海里'}`)
+          .join('<br>');
       }
       function minutes(value) { return value == null ? '预测期内不进入 / 不可预测' : value === 0 ? '已在区域内' : `${value.toFixed(1)} 分钟`; }
       function securityPopup(v) {
@@ -768,6 +837,7 @@
         vessels.set(key, v);
         lastSeen.set(key, { time: (v.receivedAt || Date.now() / 1000) * 1000, vessel: v });
         warnLevels.set(key, warnLevelOf(v));
+        vesselIslands.set(key, islandsOf(v));
         syncMarker(key, v);
         updateTypeCounts();
         updateVisibleCount();
@@ -836,7 +906,7 @@
       function removeVessel(key) {
         const marker = markers.get(key);
         if (marker) map.removeLayer(marker);
-        markers.delete(key); vessels.delete(key); lastSeen.delete(key); warnLevels.delete(key);
+        markers.delete(key); vessels.delete(key); lastSeen.delete(key); warnLevels.delete(key); vesselIslands.delete(key);
         if (key === selectedKey) closeDetail();
       }
 

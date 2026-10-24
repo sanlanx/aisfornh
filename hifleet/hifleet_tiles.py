@@ -12,7 +12,7 @@ HiFleet 网页地图是 Leaflet + wmts.hifleet.com 的 XYZ 瓦片（Web 墨卡�
     python hifleet/hifleet_tiles.py serve
 
     # 2) 离线下载某个范围、某些层级的瓦片（经度/纬度范围，层级范围）
-    python hifleet/hifleet_tiles.py download --bbox 99 3 119 23 --zoom 2-10
+    python hifleet/hifleet_tiles.py download --bbox 102 3 122 23 --zoom 2-10
 """
 from __future__ import annotations
 
@@ -205,7 +205,7 @@ def main() -> None:
     d = sub.add_parser("download", help="按经纬度范围离线下载瓦片")
     d.add_argument("--layer", default="street-zh", choices=list(LAYERS))
     d.add_argument("--bbox", nargs=4, type=float, metavar=("WEST", "SOUTH", "EAST", "NORTH"),
-                   default=(99, 3, 119, 23), help="默认南海：99 3 119 23")
+                   default=(102, 3, 122, 23), help="默认南海：102 3 122 23")
     d.add_argument("--zoom", default="2-8", help="层级范围，如 2-10 或 12")
     args = ap.parse_args()
 

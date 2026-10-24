@@ -44,7 +44,9 @@ AISSTREAM_URL = "wss://stream.aisstream.io/v0/stream"
 # 注意：兼容流使用 [纬度, 经度]，而 GeoJSON 通常使用 [经度, 纬度]。
 # 这里的两个角点分别是南海范围的西南角和东北角。
 # Open Waters 个人 Token 的订阅面积上限为 400 平方度；20°×20° 正好达到上限。
-SOUTH_CHINA_SEA_BBOX = [[[3.0, 99.0], [23.0, 119.0]]]
+# 东经 102°–122°：比原先的 99°–119° 东移 3°，覆盖到菲律宾西岸，南海诸岛东侧的 200 海里分层
+# （最东约 121.3°E）完整落在范围内；西侧只少了泰国湾西部和马来半岛西岸。
+SOUTH_CHINA_SEA_BBOX = [[[3.0, 102.0], [23.0, 122.0]]]
 # 不同 AIS 船型使用不同的消息名。除了 Class A 的 PositionReport，
 # 也订阅 Class B 和远距离 AIS 报文，避免漏掉部分船舶。
 POSITION_MESSAGE_TYPES = [
@@ -1055,6 +1057,8 @@ def create_app() -> web.Application:
     # 岛礁轮廓（hifleet/coastline.py 生成）和 12/24/200 海里分层（hifleet/zones.py 生成）。
     app.router.add_get("/coastline.geojson", geojson_file("coastline.geojson"))
     app.router.add_get("/zones.geojson", geojson_file("zones.geojson"))
+    # 单个岛礁的 12/24 海里范围：有船靠近时前端画出该岛礁的边界线。
+    app.router.add_get("/island_zones.geojson", geojson_file("island_zones.geojson"))
     app.router.add_get("/ws", browser_ws)
     # HiFleet 底图瓦片代理：后端现签 auth_key 并缓存到 hifleet/tiles_cache。
     hifleet_tiles.setup(app)
