@@ -11,7 +11,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any
@@ -173,100 +172,6 @@ def _clean_text(value: Any) -> str | None:
     return cleaned or None
 
 
-def vessel_type_details(value: Any) -> tuple[int | None, str]:
-    """把 AIS 船型编码归并为适合地图筛选的船型类别。"""
-
-    code = _integer(value)
-    if code is None and isinstance(value, str):
-        text = value.strip().casefold()
-        text_types = {
-            "fishing": "捕捞船", "fishing vessel": "捕捞船",
-            "tug": "拖船", "tugboat": "拖船",
-            "passenger": "客船", "passenger vessel": "客船", "ferry": "客船",
-            "cargo": "货船", "cargo vessel": "货船", "container": "货船",
-            "tanker": "油轮", "oil tanker": "油轮",
-            "pilot": "引航船", "pilot vessel": "引航船",
-            "rescue": "搜救船", "search and rescue": "搜救船",
-            "service": "服务船", "supply": "服务船",
-            "sailing": "帆船", "sailboat": "帆船", "yacht": "游艇",
-            "military": "军舰", "navy": "军舰",
-        }
-        if text in text_types:
-            return None, text_types[text]
-    if code is None:
-        return None, "未知类型"
-    if code == 0:
-        return code, "未知类型"
-    # 20–29 是地效翼船（WIG），归入高速船一类。
-    if 20 <= code <= 29:
-        return code, "高速船"
-    if code == 30:
-        return code, "捕捞船"
-    # 31、32 是拖带作业；52 是 Tug（拖船），三者都归“拖船”。
-    if code in (31, 32, 52):
-        return code, "拖船"
-    if code == 33:
-        return code, "疏浚/水下作业"
-    if code == 34:
-        return code, "潜水作业"
-    if code == 35:
-        return code, "军舰"
-    if code == 36:
-        return code, "帆船"
-    if code == 37:
-        return code, "游艇"
-    if 40 <= code <= 49:
-        return code, "高速船"
-    if code == 50:
-        return code, "引航船"
-    if code == 51:
-        return code, "搜救船"
-    # 53 港口拖驳、54 防污、55 执法、58 医疗、59 非战斗舰等，归“服务船”。
-    if 53 <= code <= 59:
-        return code, "服务船"
-    if 60 <= code <= 69:
-        return code, "客船"
-    if 70 <= code <= 79:
-        return code, "货船"
-    if 80 <= code <= 89:
-        return code, "油轮"
-    # 其余（1–19 预留、38–39 预留、90–99 其他）统一归“其他船舶”。
-    return code, "其他船舶"
-
-
-def infer_vessel_type_from_name(name: Any) -> str | None:
-    """从船名中的常见关键词推断类别，作为 AIS 静态编码缺失时的补充。"""
-
-    if not isinstance(name, str):
-        return None
-    text = name.strip().casefold()
-    if not text:
-        return None
-    patterns = (
-        ("油轮", ("tanker", "oil", "lng", "lpg", "chemical", "油轮")),
-        ("捕捞船", ("fishing", "fish", "trawler", "渔", "捕捞")),
-        ("拖船", ("tug", "towboat", "towing", "拖轮", "拖船")),
-        ("疏浚/水下作业", ("dredg", "dredger", "挖泥", "疏浚")),
-        ("搜救船", ("search and rescue", "rescue", "sar", "搜救")),
-        ("引航船", ("pilot", "引航")),
-        ("客船", ("passenger", "ferry", "cruise", "客船", "渡轮")),
-        ("货船", ("cargo", "container", "bulk", "freight", "货船", "集装箱")),
-        ("游艇", ("yacht", "游艇")),
-        ("帆船", ("sailboat", "sailing", "帆船")),
-        ("服务船", ("service", "supply", "tender", "workboat", "港务")),
-        ("军舰", ("military", "navy", "patrol", "海军")),
-    )
-    def contains_keyword(keyword: str) -> bool:
-        if keyword.isascii():
-            return re.search(rf"(?<![a-z]){re.escape(keyword)}(?![a-z])", text) is not None
-        return keyword in text
-
-    for label, keywords in patterns:
-        if any(contains_keyword(keyword) for keyword in keywords):
-            return label
-    return None
-
-
 def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
     """解析静态报文（ShipStaticData / StaticDataReport），提取 MMSI、IMO、船名和船型。"""
 
@@ -311,21 +216,16 @@ def normalize_static(payload: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if raw_type is None:
         raw_type = _get(metadata, "ShipType", "shipType", "ship_type")
-    code, label = vessel_type_details(raw_type)
-    source = "ais" if label != "未知类型" else "unknown"
-    if source == "unknown":
-        inferred = infer_vessel_type_from_name(name)
-        if inferred:
-            label = inferred
-            source = "name"
+    # 船型只用 HiFleet 档案；AIS 船型编码只保留原值供参考。
+    code = _integer(raw_type) or None
     return {
         "mmsi": mmsi,
         "imo": imo,
         "callSign": call_sign,
         "destination": destination,
         "vesselTypeCode": code,
-        "vesselType": label,
-        "vesselTypeSource": source,
+        "vesselType": "未知类型",
+        "vesselTypeSource": "unknown",
         "receivedAt": time.time(),
     }
 
@@ -368,13 +268,7 @@ def normalize_position(payload: dict[str, Any]) -> dict[str, Any] | None:
     raw_type = _get(position, "Type", "ShipType", "ShipTypeCode")
     if raw_type is None:
         raw_type = _get(metadata, "ShipType", "shipType", "ship_type")
-    vessel_type_code, vessel_type = vessel_type_details(raw_type)
-    vessel_type_source = "ais" if vessel_type != "未知类型" else "unknown"
-    if vessel_type_source == "unknown":
-        inferred = infer_vessel_type_from_name(name)
-        if inferred:
-            vessel_type = inferred
-            vessel_type_source = "name"
+    vessel_type_code = _integer(raw_type) or None
     timestamp = (
         _get(metadata, "time_utc", "timestamp")
         or _get(position, "Timestamp")
@@ -400,8 +294,8 @@ def normalize_position(payload: dict[str, Any]) -> dict[str, Any] | None:
         "headingInputStatus": "有效" if heading is not None else ("缺失" if raw_heading is None else "越界"),
         "navStatus": nav_status,
         "vesselTypeCode": vessel_type_code,
-        "vesselType": vessel_type,
-        "vesselTypeSource": vessel_type_source,
+        "vesselType": "未知类型",
+        "vesselTypeSource": "unknown",
         "messageType": message_type,
         "timestamp": timestamp,
         "receivedAt": time.time(),
@@ -603,6 +497,9 @@ def load_vessel_type_cache(path: Path = VESSEL_TYPE_CACHE_FILE) -> dict[int, dic
         received = _number(entry.get("receivedAt")) or 0.0
         label = entry.get("vesselType")
         if mmsi is None or received < cutoff or label in (None, "", "未知类型"):
+            continue
+        # 只恢复 HiFleet 查到的船型，旧版缓存里的 AIS 编码和船名推断结果丢弃。
+        if entry.get("vesselTypeSource") != "hifleet":
             continue
         cache[mmsi] = {
             "vesselTypeCode": entry.get("vesselTypeCode"),

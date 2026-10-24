@@ -95,7 +95,7 @@ Class A 的 `ShipStaticData`（type 5）还带 IMO、呼号和目的港。IMO �
 
 ### 船型来源：HiFleet（按 MMSI）
 
-每出现一条新船，后端会在后台按 MMSI 查 HiFleet 的船舶档案（[hifleet/hifleet_info.py](hifleet/hifleet_info.py)）。它直接调用网页 Search 背后的 `sameShipSearch.do` 接口，不启动浏览器。HiFleet 的船型（如 `Bulk_carrier`、`Fishing_vessel`、`Tug`）会归并到地图的船型类别。受限船舶或船型为 Unknown 时，再用搜索框下拉建议接口 `getShipSuggest.do` 补一个中文船型。船型优先级：HiFleet > AIS 船型编码 > 船名关键词推断。
+每出现一条新船，后端会在后台按 MMSI 查 HiFleet 的船舶档案（[hifleet/hifleet_info.py](hifleet/hifleet_info.py)）。它直接调用网页 Search 背后的 `sameShipSearch.do` 接口，不启动浏览器。HiFleet 的船型（如 `Bulk_carrier`、`Fishing_vessel`、`Tug`）会归并到地图的船型类别。受限船舶或船型为 Unknown 时，再用搜索框下拉建议接口 `getShipSuggest.do` 补一个中文船型。船型只用 HiFleet 的结果，不再用 AIS 船型编码或船名推断；HiFleet 查不到船型的船显示为“未知类型”。
 
 查询结果按 MMSI 写进 `hifleet/ship_info_cache.json`，已缓存的 MMSI 不会重复查，只有新出现的才排队，请求之间间隔 1.5 秒。查到的档案 90 天后重查一次（MMSI 偶尔会重新分配），查不到、受限或船型未知的 7 天后重查，网络错误 10 分钟后重试。岸台、航标等非船舶 MMSI（不是 9 位或首位不在 2–7）不查。HiFleet 档案里的 IMO、呼号会补到 AIS 没播这些字段的船上。
 
@@ -163,7 +163,7 @@ ws://127.0.0.1:8000/ws
 - 根据 AIS 船型改变标记颜色；
 - 点击标记时显示船舶详情。
 
-页面右上角的“船只类型”面板可以同时勾选多个类型，地图只显示选中的船只。船型优先来自 AIS 静态报文中的 `Type` / `ShipType` 编码——Class A 来自 `ShipStaticData`，Class B 来自 `StaticDataReport` 的 `ReportB.ShipType`——后端把编码归并为捕捞船、拖船、客船、货船、油轮等类别；如果静态编码暂时没有上报，会根据船名中的 `tanker`、`cargo`、`fishing`、`tug` 等常见关键词进行补充推断。详情弹窗会显示类型来源；两种方式都无法判断时才归入“未知类型”。
+页面右上角的“船只类型船型只来自 HiFleet 按 MMSI 查到的档案（见上文“船型来源：HiFleet”），AIS 静态报文里的船型编码只保留原值显示在详情里，不参与分类；HiFleet 查不到船型的船归入“未知类型”。类型来源；两种方式都无法判断时才归入“未知类型”。
 
 需要注意：AIS 位置报文（type 1/2/3）本身不含船型，船型只来自静态报文，而静态报文很稀疏（Class A 约每 6 分钟才播一次）。因此服务刚启动时大部分船是“未知类型”，要随着静态报文陆续到达才逐步填充。为避免每次重启都从头再等，后端把已判明的船型按 MMSI 缓存到磁盘（`vessel_types_cache.json`，默认 2 小时 TTL），重启后立即恢复；可用环境变量 `VESSEL_TYPE_CACHE_FILE` 指定其他位置。
 
