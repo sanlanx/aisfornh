@@ -14,3 +14,5 @@ hifleet/tiles_cache/
 hifleet/ship_info_cache.json
 # MySQL 连接参数（含密码）。
 mysql.yaml
+# GDELT 原始压缩包缓存（一天约 800 MB，删掉会重新下载）。
+gdelt/raw/

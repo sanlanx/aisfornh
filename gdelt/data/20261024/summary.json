@@ -1,0 +1,61 @@
+{
+  "date": "2026-10-24",
+  "generated_at": "2026-10-25T04:03:54Z",
+  "articles": 77,
+  "articles_translated": 66,
+  "articles_by_lang": {
+    "zho": 38,
+    "vie": 24,
+    "eng": 11,
+    "kor": 2,
+    "msa": 1,
+    "rus": 1
+  },
+  "articles_by_country": {
+    "CN": 50,
+    "VN": 33,
+    "US": 27,
+    "PH": 21
+  },
+  "events": 177,
+  "events_by_quad_class": {
+    "1": 121,
+    "2": 17,
+    "3": 12,
+    "4": 27
+  },
+  "top_reasons": {
+    "loc:south_china_sea": 71,
+    "kw:南海": 4,
+    "kw:biển đông": 2,
+    "kw:仁爱礁": 1,
+    "loc:spratly": 1,
+    "kw:仁愛礁": 1,
+    "kw:남중국해": 1,
+    "loc:scarborough shoal": 1,
+    "loc:中沙群岛": 1
+  },
+  "top_sources": {
+    "china.com": 5,
+    "163.com": 4,
+    "ltn.com.tw": 4,
+    "epochtimes.com": 3,
+    "yam.com": 3,
+    "baochinhphu.vn": 3,
+    "baomoi.com": 3,
+    "eurasiareview.com": 2,
+    "ntdtv.com": 2,
+    "qdnd.vn": 2,
+    "hkcd.com": 2,
+    "baidu.com": 2,
+    "freemalaysiatoday.com": 2,
+    "81.cn": 1,
+    "hn.rednet.cn": 1,
+    "storm.mg": 1,
+    "baohatinh.vn": 1,
+    "vietstock.vn": 1,
+    "military.cnr.cn": 1,
+    "theguardian.com": 1
+  },
+  "missing_slices": []
+}

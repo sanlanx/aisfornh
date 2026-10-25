@@ -55,6 +55,11 @@ aisfornh/
 │   ├── zones.py              由岛礁轮廓和他国陆地外扩生成 zones / island_zones / foreign_zones.geojson
 │   ├── security.py           岛礁安防威胁度模型：态势 × 身份、邻船、硬规则和告警状态
 │   └── flags.py              按 MMSI 前三位 MID 推断船旗国和船旗类型
+├── gdelt/
+│   ├── README.md             GDELT 模块说明：过滤规则、输出字段
+│   ├── gdelt_scs.py          按天下载 GDELT 事件表和 GKG 文章表，过滤中美菲越与南海有关的新闻
+│   ├── data/<YYYYMMDD>/      过滤结果：articles.jsonl、events.jsonl、summary.json
+│   └── raw/<YYYYMMDD>/       GDELT 原始压缩包缓存（不入库）
 └── tests/
     └── test_security.py      威胁度模型单元测试（合成岛礁）
 ```
@@ -570,6 +575,17 @@ I = √(C_type(t) × C_flag(g))     t 为船型，g 为船旗分组
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## GDELT 新闻
+
+[gdelt/gdelt_scs.py](gdelt/gdelt_scs.py) 按天下载 GDELT 2.0 的新闻数据，只留下中美菲越四国与南海及其岛礁有关的文章和事件，不依赖 AIS 服务：
+
+```bash
+python gdelt/gdelt_scs.py                                       # 日期区间改 gdelt_scs.py 开头的 START_DATE、END_DATE
+python gdelt/gdelt_scs.py --start 2026-01-01 --end 2026-01-02   # 或者命令行临时指定，闭区间
+```
+
+过滤规则、输出字段和已知误报见 [gdelt/README.md](gdelt/README.md)。
 
 ## 数据覆盖范围
 
