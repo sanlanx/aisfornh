@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import logging
+import math
 import os
 import re
 import time
@@ -81,6 +83,46 @@ JOIN (SELECT mmsi, MAX(reported_at) AS t FROM vessel_position
 # 一次最多返回这么多轨迹点，按 30 秒抽稀约 3 天。
 MAX_TRACK_POINTS = 10_000
 
+# 历史查询：时间段 [start, end) 内出现过的船，每艘带段内点数、首末时间和最后一个点，再接上档案。
+SELECT_RANGE_VESSELS = """
+SELECT s.mmsi, v.imo, v.vessel_type, v.length_m, v.width_m, v.dwt, v.first_seen_at, v.last_seen_at,
+       p.reported_at, p.latitude, p.longitude, p.sog, p.cog, p.heading, p.nav_status,
+       s.n, s.first_at
+FROM (SELECT mmsi, COUNT(*) AS n, MIN(reported_at) AS first_at, MAX(reported_at) AS last_at
+      FROM vessel_position WHERE reported_at >= %s AND reported_at < %s GROUP BY mmsi) s
+JOIN vessel_position p ON p.mmsi = s.mmsi AND p.reported_at = s.last_at
+LEFT JOIN vessel v ON v.mmsi = s.mmsi
+ORDER BY s.last_at DESC
+LIMIT %s
+"""
+# 时间段内全部船的轨迹点，按船、时间排序，方便逐船分组。
+SELECT_RANGE_TRACKS = """
+SELECT mmsi, reported_at, latitude, longitude, sog, cog
+FROM vessel_position
+WHERE reported_at >= %s AND reported_at < %s
+ORDER BY mmsi, reported_at
+LIMIT %s
+"""
+SELECT_RANGE_TYPES = """
+SELECT mmsi, vessel_type FROM vessel
+WHERE mmsi IN (SELECT DISTINCT mmsi FROM vessel_position WHERE reported_at >= %s AND reported_at < %s)
+"""
+# 按船型查档案，每艘带库里最后一个点（走 uk_point）。vessel_type 为空和 'unknown' 都算未知船型。
+SELECT_BY_TYPE = """
+SELECT v.mmsi, v.imo, v.vessel_type, v.length_m, v.width_m, v.dwt, v.first_seen_at, v.last_seen_at,
+       p.reported_at, p.latitude, p.longitude, p.sog, p.cog, p.heading, p.nav_status
+FROM vessel v
+LEFT JOIN vessel_position p ON p.mmsi = v.mmsi
+  AND p.reported_at = (SELECT MAX(reported_at) FROM vessel_position WHERE mmsi = v.mmsi)
+WHERE COALESCE(NULLIF(v.vessel_type, ''), 'unknown') = %s
+ORDER BY v.last_seen_at DESC
+LIMIT %s
+"""
+# 历史查询一次最多返回的船数；轨迹最多读取的点数，以及抽稀后返回的点数。
+MAX_RANGE_VESSELS = 10_000
+MAX_RANGE_ROWS = 500_000
+MAX_RANGE_POINTS = 50_000
+
 INSERT_POSITION = """
 INSERT IGNORE INTO vessel_position (mmsi, reported_at, received_at, latitude, longitude,
                                     sog, cog, heading, nav_status)
@@ -136,6 +178,58 @@ def _positive(value: Any) -> Any:
     """HiFleet 里尺寸、载重吨为 0 表示没登记，存成空。"""
 
     return value if isinstance(value, (int, float)) and value > 0 else None
+
+
+def _epoch(value: datetime | None) -> float | None:
+    return value.replace(tzinfo=timezone.utc).timestamp() if value is not None else None
+
+
+def _float(value: Any) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _vessel_record(row: tuple) -> dict[str, Any]:
+    """SELECT_RANGE_VESSELS / SELECT_BY_TYPE 前 15 列 → 档案 + 最后位置。"""
+
+    (mmsi, imo, vessel_type, length, width, dwt, first_seen, last_seen,
+     reported, lat, lon, sog, cog, heading, nav_status) = row[:15]
+    return {
+        "mmsi": mmsi,
+        "imo": imo,
+        "vesselType": vessel_type,
+        "length": _float(length), "width": _float(width), "dwt": dwt,
+        "firstSeenAt": _epoch(first_seen), "lastSeenAt": _epoch(last_seen),
+        "lastPosition": None if reported is None else {
+            "time": _epoch(reported),
+            "latitude": float(lat), "longitude": float(lon),
+            "sog": _float(sog), "cog": _float(cog),
+            "heading": heading, "navStatus": nav_status,
+        },
+    }
+
+
+def sample_tracks(rows: Any, max_points: int) -> tuple[list[dict[str, Any]], int]:
+    """把按 (mmsi, 时间) 排好序的轨迹行分成每船一条，总点数超过 max_points 时每 stride 个点取一个。
+
+    每条轨迹总会保留第一个和最后一个点。返回 (轨迹列表, stride)。
+    """
+
+    stride = max(1, math.ceil(len(rows) / max_points)) if max_points > 0 else 1
+    tracks = []
+    for mmsi, group in itertools.groupby(rows, key=lambda row: row[0]):
+        group = list(group)
+        kept = group[::stride]
+        if kept[-1] is not group[-1]:
+            kept.append(group[-1])
+        tracks.append({
+            "mmsi": mmsi,
+            "pointCount": len(group),
+            "points": [
+                [round(_epoch(reported), 3), float(lat), float(lon), _float(sog), _float(cog)]
+                for _, reported, lat, lon, sog, cog in kept
+            ],
+        })
+    return tracks, stride
 
 
 class VesselStorage:
@@ -286,6 +380,52 @@ class VesselStorage:
             }
             for mmsi, reported, received, lat, lon, sog, cog, heading, nav_status in rows
         ]
+
+    async def _query(self, sql: str, params: tuple) -> tuple:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, params)
+                rows = await cur.fetchall()
+            await conn.commit()
+        return rows
+
+    async def vessels_between(self, start: float, end: float) -> list[dict[str, Any]]:
+        """时间段 [start, end)（Unix 秒）内有轨迹点的船：档案、段内点数、首末时间、段内最后一个点。
+
+        只查库，不含还在写库缓冲里的最近几秒数据。按段内最后出现时间倒序。
+        """
+
+        rows = await self._query(SELECT_RANGE_VESSELS,
+                                 (utc_from_epoch(start), utc_from_epoch(end), MAX_RANGE_VESSELS))
+        records = []
+        for row in rows:
+            record = _vessel_record(row)
+            record["pointCount"], record["firstInRange"] = row[15], _epoch(row[16])
+            records.append(record)
+        return records
+
+    async def tracks_between(self, start: float, end: float) -> dict[str, Any]:
+        """时间段 [start, end) 内所有船的轨迹，点数超过 MAX_RANGE_POINTS 时等间隔抽稀。
+
+        每个点是 [Unix 秒, 纬度, 经度, 航速, 航向]。读到 MAX_RANGE_ROWS 行仍没读完时 truncated 为真。
+        """
+
+        since, until = utc_from_epoch(start), utc_from_epoch(end)
+        rows = await self._query(SELECT_RANGE_TRACKS, (since, until, MAX_RANGE_ROWS + 1))
+        truncated = len(rows) > MAX_RANGE_ROWS
+        rows = rows[:MAX_RANGE_ROWS]
+        types = dict(await self._query(SELECT_RANGE_TYPES, (since, until))) if rows else {}
+        tracks, stride = sample_tracks(rows, MAX_RANGE_POINTS)
+        for track in tracks:
+            track["vesselType"] = types.get(track["mmsi"])
+        return {"tracks": tracks, "rows": len(rows), "stride": stride, "truncated": truncated}
+
+    async def vessels_by_type(self, vessel_type: str, limit: int = MAX_RANGE_VESSELS) -> list[dict[str, Any]]:
+        """按库里的 vessel_type 查船（'unknown' 包含船型为空的船），每艘带库里最后一个点。"""
+
+        rows = await self._query(SELECT_BY_TYPE, (vessel_type, limit))
+        return [_vessel_record(row) for row in rows]
 
     async def _run(self) -> None:
         while True:

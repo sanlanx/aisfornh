@@ -108,6 +108,11 @@
       .side > .flag-panel { flex-shrink: 0; overflow: visible; }
       /* 船只类型共 16 类，至少显示约 10 行；整列放不下时右侧栏自己滚动。 */
       .side > .type-panel { min-height: min(310px, 45vh); }
+      /* 历史查询面板：默认收起，展开后按时间段查船、画轨迹，或按船型查船。 */
+      .history-panel summary { cursor: pointer; }
+      .history-panel .security-select { margin-top: 3px; }
+      .history-actions { margin-top: 8px; }
+      .history-actions .security-select { margin-top: 0; min-width: 0; flex: 1; }
       @media (max-width: 650px) { header { display: block; } .status { margin-top: 8px; width: max-content; } .side { top: auto; right: 10px; bottom: 52px; width: min(230px, calc(100vw - 20px)); max-height: 55vh; } .warn-list { top: 60px; right: 10px; left: 10px; width: auto; max-height: 40vh; } .vessel-detail { top: 60px; left: 10px; right: 10px; width: auto; max-height: 45vh; } .legend { left: 10px; bottom: 118px; max-width: calc(100vw - 20px); } }
     </style>
   </head>
@@ -120,6 +125,24 @@
     <!-- Leaflet 会把地图和船舶箭头渲染到这个容器中。 -->
     <div id="map" aria-label="南海 AIS 船舶地图"></div>
     <div class="side">
+      <details class="panel history-panel">
+        <summary class="filters-title">历史查询（数据库）</summary>
+        <label class="security-note" for="history-start">开始时间</label>
+        <input id="history-start" class="security-select" type="datetime-local" />
+        <label class="security-note" for="history-end">结束时间</label>
+        <input id="history-end" class="security-select" type="datetime-local" />
+        <div class="filter-actions history-actions">
+          <button id="history-vessels" type="button">查船只</button>
+          <button id="history-tracks" type="button">画轨迹</button>
+          <button id="history-clear" type="button">清除轨迹</button>
+        </div>
+        <label class="security-note" for="history-type">按船型查询</label>
+        <div class="filter-actions history-actions">
+          <select id="history-type" class="security-select"></select>
+          <button id="history-by-type" type="button">查询</button>
+        </div>
+        <div id="history-status" class="security-note">轨迹最长 72 小时，船只列表最长 31 天</div>
+      </details>
       <section class="panel security-panel" aria-labelledby="security-title">
         <div class="filters-header"><span id="security-title" class="filters-title">岛礁安防预警</span><span class="subtitle">模型 v2.0</span></div>
         <div id="security-summary"></div>
@@ -157,6 +180,13 @@
         <button id="warn-close" class="warn-close" type="button" aria-label="关闭船只列表">×</button>
       </div>
       <ul id="warn-items" class="warn-items"></ul>
+    </section>
+    <section id="history-list" class="panel warn-list" hidden aria-labelledby="history-list-title">
+      <div class="warn-list-header">
+        <span id="history-list-title" class="warn-list-title"></span>
+        <button id="history-list-close" class="warn-close" type="button" aria-label="关闭历史查询结果">×</button>
+      </div>
+      <ul id="history-items" class="warn-items"></ul>
     </section>
     <!-- <div class="legend"><strong>箭头</strong>=船只（颜色按类型，按航向旋转）· 点击查看 AIS 详情</div> -->
     <!-- Leaflet 是地图显示库，必须在下面的业务脚本之前加载。 -->
@@ -556,6 +586,7 @@
       function toggleWarnList(key) {
         openWarnLevel = openWarnLevel === key ? null : key;
         warnListEl.hidden = !openWarnLevel;
+        if (openWarnLevel) historyListEl.hidden = true;  // 两个列表在同一位置，只显示一个
         renderWarnings();
       }
       // 跳到船的位置并打开它的信息窗口。
@@ -580,7 +611,8 @@
       document.addEventListener('keydown', event => {
         if (event.key !== 'Escape') return;
         if (openWarnLevel) toggleWarnList(openWarnLevel);
-        else if (selectedKey) closeDetail();
+        else if (!historyListEl.hidden) historyListEl.hidden = true;
+        else if (!detailEl.hidden) closeDetail();
       });
       renderWarnSummary();
       document.getElementById('ring-mode').addEventListener('change', event => {
@@ -937,6 +969,7 @@
         detailBody.innerHTML = detailHtml(v);
       }
       function setSelected(key) {
+        historyMarkerLayer.clearLayers();
         const previous = selectedKey;
         selectedKey = key;
         // 重绘新旧两艘船的图标，切换外圈高亮。
@@ -1011,6 +1044,158 @@
         trackLine.setLatLngs(latlngs);
       }
       document.getElementById('vessel-detail-close').addEventListener('click', closeDetail);
+
+      // ---------- 历史查询（后端从 MySQL 读取） ----------
+      // /api/history/vessels：时间段内的船；/api/history/tracks：时间段内全部船的轨迹；
+      // /api/vessels/by-type：按船型查船。时间输入框是本地时间，发给后端前换成 Unix 秒。
+      const historyStartEl = document.getElementById('history-start');
+      const historyEndEl = document.getElementById('history-end');
+      const historyTypeEl = document.getElementById('history-type');
+      const historyStatusEl = document.getElementById('history-status');
+      const historyListEl = document.getElementById('history-list');
+      const historyListTitle = document.getElementById('history-list-title');
+      const historyItemsEl = document.getElementById('history-items');
+      const historyTrackLayer = L.layerGroup().addTo(map);
+      const historyMarkerLayer = L.layerGroup().addTo(map);
+      let historyRequest = 0;
+      // 列表一次最多渲染这么多行，避免几千艘船时页面卡顿。
+      const HISTORY_LIST_LIMIT = 500;
+      function localInputValue(date) {
+        const pad = n => String(n).padStart(2, '0');
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      }
+      historyEndEl.value = localInputValue(new Date());
+      historyStartEl.value = localInputValue(new Date(Date.now() - 24 * 3600 * 1000));
+      TYPE_ORDER.forEach(type => historyTypeEl.add(new Option(type, type)));
+      function historyRange() {
+        const start = new Date(historyStartEl.value).getTime() / 1000;
+        const end = new Date(historyEndEl.value).getTime() / 1000;
+        if (!Number.isFinite(start) || !Number.isFinite(end)) throw new Error('请填写开始和结束时间');
+        if (end <= start) throw new Error('结束时间必须晚于开始时间');
+        return `start=${start}&end=${end}`;
+      }
+      // 发请求并处理“后面的请求先回来”：只有最新一次请求的结果会被使用。
+      async function historyFetch(url) {
+        const request = ++historyRequest;
+        historyStatusEl.textContent = '正在查询…';
+        const response = await fetch(url);
+        const data = await response.json();
+        if (request !== historyRequest) return null;
+        if (!response.ok) throw new Error(data.error || response.status);
+        return data;
+      }
+      async function runHistory(task) {
+        try { await task(); } catch (error) { historyStatusEl.textContent = `查询失败：${error.message}`; }
+      }
+      function historyDetailHtml(v) {
+        const flag = flagCategory(v), p = v.lastPosition;
+        const rows = [
+          ['MMSI', format(v.mmsi)],
+          ['船旗', `${escapeHtml(flagName(v))}<span class="flag-badge" style="--flag-color:${flag.color}">${flag.label}</span>`],
+          ['IMO', format(v.imo)],
+          ['呼号', escapeHtml(format(v.callSign))],
+          ['船只类型', escapeHtml(vesselType(v)) + (v.hifleetType ? `（HiFleet：${escapeHtml(v.hifleetType)}）` : '')],
+          ['船长 × 船宽', v.length || v.width ? `${format(v.length, ' m')} × ${format(v.width, ' m')}` : '—'],
+          ['载重吨', format(v.dwt, ' t')],
+          ['目的港', escapeHtml(format(v.destination))],
+          ['首次出现', v.firstSeenAt ? trackTime(v.firstSeenAt) : '—'],
+          ['最后出现', v.lastSeenAt ? trackTime(v.lastSeenAt) : '—'],
+        ];
+        if (v.pointCount != null) {
+          rows.push(['时段内', `${v.pointCount} 个点 · ${trackTime(v.firstInRange)} 至 ${trackTime(p.time)}`]);
+        }
+        if (p) {
+          rows.push(['最后位置', `${p.latitude.toFixed(5)}, ${p.longitude.toFixed(5)}（${trackTime(p.time)}）`],
+            ['航速', format(p.sog, ' kn')], ['航向', format(p.cog, '°')], ['船艏向', format(p.heading, '°')]);
+        }
+        rows.push(['实时地图', v.live ? '在线' : '不在线']);
+        return `<div class="popup"><table>${rows.map(([k, val]) => `<tr><td>${k}</td><td>${val}</td></tr>`).join('')}</table></div>`;
+      }
+      // 点击历史结果：船在实时地图上就跳过去看实时详情，否则在库里最后的位置打个点并显示档案。
+      function showHistoryVessel(v) {
+        const key = String(v.mmsi);
+        if (markers.has(key)) { historyListEl.hidden = true; flyToVessel(key); return; }
+        closeDetail();
+        detailTitle.textContent = `${v.name || 'Unknown vessel'}（历史）`;
+        detailBody.innerHTML = historyDetailHtml(v);
+        detailEl.hidden = false;
+        const p = v.lastPosition;
+        if (p) {
+          L.circleMarker([p.latitude, p.longitude], { radius: 7, color: '#ffffff', weight: 2, fillColor: typeColor(vesselType(v)), fillOpacity: 1 })
+            .addTo(historyMarkerLayer);
+          map.flyTo([p.latitude, p.longitude], Math.max(map.getZoom(), 10), { duration: 0.8 });
+        }
+      }
+      function renderHistoryList(title, list, describe) {
+        if (openWarnLevel) toggleWarnList(openWarnLevel);
+        historyListTitle.textContent = list.length > HISTORY_LIST_LIMIT
+          ? `${title} · ${list.length} 艘（列出前 ${HISTORY_LIST_LIMIT} 艘）` : `${title} · ${list.length} 艘`;
+        const items = list.slice(0, HISTORY_LIST_LIMIT).map(v => {
+          const li = document.createElement('li');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'warn-item';
+          const name = document.createElement('strong');
+          name.textContent = `${v.name || v.mmsi} · ${vesselType(v)}${v.live ? ' · 在线' : ''}`;
+          const info = document.createElement('span');
+          info.textContent = `MMSI ${v.mmsi} · ${flagName(v)} · ${describe(v)}`;
+          btn.append(name, info);
+          btn.addEventListener('click', () => showHistoryVessel(v));
+          li.append(btn);
+          return li;
+        });
+        if (!items.length) {
+          const empty = document.createElement('li');
+          empty.className = 'warn-empty';
+          empty.textContent = '没有查到船只';
+          items.push(empty);
+        }
+        historyItemsEl.replaceChildren(...items);
+        historyListEl.hidden = false;
+      }
+      document.getElementById('history-vessels').addEventListener('click', () => runHistory(async () => {
+        const data = await historyFetch(`/api/history/vessels?${historyRange()}`);
+        if (!data) return;
+        historyStatusEl.textContent = `时段内 ${data.count} 艘船${data.count >= data.limit ? `（已达上限 ${data.limit}）` : ''}`;
+        renderHistoryList('时段内船只', data.vessels, v => `${v.pointCount} 个点 · 最后 ${trackTime(v.lastPosition.time)}`);
+      }));
+      document.getElementById('history-by-type').addEventListener('click', () => runHistory(async () => {
+        const type = historyTypeEl.value;
+        const data = await historyFetch(`/api/vessels/by-type?type=${encodeURIComponent(type)}`);
+        if (!data) return;
+        historyStatusEl.textContent = `${type} ${data.count} 艘${data.count >= data.limit ? `（已达上限 ${data.limit}）` : ''}`;
+        renderHistoryList(type, data.vessels, v => v.lastPosition ? `最后 ${trackTime(v.lastPosition.time)}` : '库里没有轨迹点');
+      }));
+      // 全部船的轨迹：按船型着色，细线画在 canvas 上；悬停加粗并显示船名、时间和点数。
+      document.getElementById('history-tracks').addEventListener('click', () => runHistory(async () => {
+        const data = await historyFetch(`/api/history/tracks?${historyRange()}`);
+        if (!data) return;
+        historyTrackLayer.clearLayers();
+        let points = 0;
+        data.tracks.forEach(t => {
+          const latlngs = t.points.map(p => [p[1], p[2]]);
+          points += latlngs.length;
+          const color = typeColor(vesselType(t));
+          const tip = `${escapeHtml(t.name || t.mmsi)} · ${escapeHtml(vesselType(t))} · MMSI ${t.mmsi}<br>`
+            + `${trackTime(t.points[0][0])} 至 ${trackTime(t.points[t.points.length - 1][0])} · ${t.pointCount} 个点`;
+          const line = latlngs.length > 1
+            ? L.polyline(latlngs, { color, weight: 1.5, opacity: 0.8 })
+            : L.circleMarker(latlngs[0], { radius: 2, color, weight: 1, fillOpacity: 1 });
+          line.bindTooltip(tip, { sticky: true })
+            .on('mouseover', () => line.setStyle({ weight: 4, opacity: 1 }))
+            .on('mouseout', () => line.setStyle(latlngs.length > 1 ? { weight: 1.5, opacity: 0.8 } : { weight: 1, opacity: 1 }))
+            .addTo(historyTrackLayer);
+        });
+        historyStatusEl.textContent = `${data.tracks.length} 艘船的轨迹，画了 ${points} 个点`
+          + (data.stride > 1 ? `（共 ${data.rows} 个，每 ${data.stride} 个取 1 个）` : '')
+          + (data.truncated ? '；点数超过上限，只读取了一部分，请缩短时间段' : '');
+      }));
+      document.getElementById('history-clear').addEventListener('click', () => {
+        historyRequest += 1;  // 让还没返回的轨迹请求作废
+        historyTrackLayer.clearLayers();
+        historyStatusEl.textContent = '已清除历史轨迹';
+      });
+      document.getElementById('history-list-close').addEventListener('click', () => { historyListEl.hidden = true; });
 
       // 收到一条船位时：保存最新数据，并按当前筛选条件更新地图标记。
       function updateVessel(v) {

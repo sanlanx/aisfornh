@@ -10,8 +10,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -886,6 +888,128 @@ async def vessel_track(request: web.Request) -> web.Response:
     return web.json_response({"mmsi": mmsi, "hours": hours, "points": points})
 
 
+# 历史查询的时间跨度上限：船只列表 31 天，全部船的轨迹 72 小时（3 天约 13 万点）。
+MAX_RANGE_HOURS = 31 * 24
+MAX_TRACKS_HOURS = 72
+UNKNOWN_TYPE = "未知类型"
+
+
+def _bad_request(message: str) -> web.HTTPBadRequest:
+    return web.HTTPBadRequest(text=json.dumps({"error": message}, ensure_ascii=False),
+                              content_type="application/json")
+
+
+def _require_storage(request: web.Request) -> storage.VesselStorage:
+    store = request.app.get("storage")
+    if store is None:
+        raise web.HTTPServiceUnavailable(text=json.dumps({"error": "未配置数据库"}, ensure_ascii=False),
+                                         content_type="application/json")
+    return store
+
+
+def parse_time_param(value: str | None) -> float | None:
+    """查询参数里的时间 → Unix 秒。接受 Unix 秒或 ISO 8601；ISO 不带时区时按 UTC（和库里一致）。"""
+
+    if value is None or not value.strip():
+        return None
+    value = value.strip()
+    number = _number(value)
+    if number is not None:
+        return number if math.isfinite(number) else None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def time_range(request: web.Request, max_hours: float) -> tuple[float, float]:
+    """读取 ?start=&end=，校验后返回 (start, end) Unix 秒；不合法时抛 400。"""
+
+    start = parse_time_param(request.query.get("start"))
+    end = parse_time_param(request.query.get("end"))
+    if start is None or end is None:
+        raise _bad_request("start、end 必填，格式为 Unix 秒或 ISO 8601（如 2026-10-24T08:00:00+08:00）")
+    if end <= start:
+        raise _bad_request("end 必须晚于 start")
+    if end - start > max_hours * 3600:
+        raise _bad_request(f"时间跨度不能超过 {max_hours:g} 小时")
+    return start, end
+
+
+def vessel_details(app: web.Application, record: dict[str, Any]) -> dict[str, Any]:
+    """给库里查到的船补上船名、呼号、目的港、船旗，以及它现在是否在实时地图上。"""
+
+    mmsi = record["mmsi"]
+    info = app["ship_info"].get(mmsi) or {}
+    live = app["vessels"].get(mmsi) or {}
+    ids = app["vessel_ids"].get(mmsi, {})
+    live_name = live.get("name") if live.get("name") != "Unknown vessel" else None
+    vessel_type = record.get("vesselType") or info.get("vesselType")
+    record.update(
+        name=live_name or info.get("name"),
+        callSign=ids.get("callSign") or info.get("callSign"),
+        destination=ids.get("destination"),
+        imo=record.get("imo") or ids.get("imo") or info.get("imo"),
+        vesselType=UNKNOWN_TYPE if vessel_type in (None, "", "unknown") else vessel_type,
+        hifleetType=info.get("hifleetSubtype") or info.get("hifleetType"),
+        flag=flag_info(mmsi),
+        live=mmsi in app["vessels"],
+    )
+    return record
+
+
+async def vessels_in_range(request: web.Request) -> web.Response:
+    """时间段内出现过的船：/api/history/vessels?start=&end=，跨度最长 31 天。"""
+
+    store = _require_storage(request)
+    start, end = time_range(request, MAX_RANGE_HOURS)
+    try:
+        records = await store.vessels_between(start, end)
+    except Exception as exc:
+        logger.warning("Failed to read vessels in range: %s", exc)
+        return web.json_response({"error": "数据库读取失败"}, status=503)
+    vessels = [vessel_details(request.app, record) for record in records]
+    return web.json_response({"start": start, "end": end, "count": len(vessels),
+                              "limit": storage.MAX_RANGE_VESSELS, "vessels": vessels})
+
+
+async def tracks_in_range(request: web.Request) -> web.Response:
+    """时间段内所有船的轨迹：/api/history/tracks?start=&end=，跨度最长 72 小时。"""
+
+    store = _require_storage(request)
+    start, end = time_range(request, MAX_TRACKS_HOURS)
+    try:
+        result = await store.tracks_between(start, end)
+    except Exception as exc:
+        logger.warning("Failed to read tracks in range: %s", exc)
+        return web.json_response({"error": "数据库读取失败"}, status=503)
+    for track in result["tracks"]:
+        info = vessel_details(request.app, {"mmsi": track["mmsi"], "vesselType": track["vesselType"]})
+        track.update(name=info["name"], vesselType=info["vesselType"], flag=info["flag"])
+    return web.json_response({"start": start, "end": end, **result})
+
+
+async def vessels_of_type(request: web.Request) -> web.Response:
+    """按船型查船及详细档案：/api/vessels/by-type?type=货船；type=未知类型 查船型未知的船。"""
+
+    store = _require_storage(request)
+    vessel_type = (request.query.get("type") or "").strip()
+    if not vessel_type or len(vessel_type) > 16:
+        raise _bad_request("type 必填，例如 货船、油轮、捕捞船、未知类型")
+    db_type = "unknown" if vessel_type in (UNKNOWN_TYPE, "unknown") else vessel_type
+    try:
+        records = await store.vessels_by_type(db_type)
+    except Exception as exc:
+        logger.warning("Failed to read vessels of type %s: %s", vessel_type, exc)
+        return web.json_response({"error": "数据库读取失败"}, status=503)
+    vessels = [vessel_details(request.app, record) for record in records]
+    return web.json_response({"type": vessel_type, "count": len(vessels),
+                              "limit": storage.MAX_RANGE_VESSELS, "vessels": vessels})
+
+
 async def security_refresh_loop(app: web.Application) -> None:
     """即使所有上游断线，也更新数据时效、告警状态并清理过期船位。"""
     while True:
@@ -1035,6 +1159,10 @@ def create_app() -> web.Application:
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/api/security/model", security_model_info)
     app.router.add_get("/api/track/{mmsi}", vessel_track)
+    # 历史查询（MySQL）：时间段内的船、时间段内全部轨迹、按船型查船。
+    app.router.add_get("/api/history/vessels", vessels_in_range)
+    app.router.add_get("/api/history/tracks", tracks_in_range)
+    app.router.add_get("/api/vessels/by-type", vessels_of_type)
     # 岛礁轮廓（hifleet/coastline.py 生成）和 12/24/200 海里分层（hifleet/zones.py 生成）。
     app.router.add_get("/coastline.geojson", geojson_file("coastline.geojson"))
     app.router.add_get("/zones.geojson", geojson_file("zones.geojson"))
